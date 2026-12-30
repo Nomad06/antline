@@ -5,7 +5,9 @@ name_contract - the frozen method signatures, DTO field names, error codes, unit
 boundary rules. You do NOT receive the implementation diff, and you must not go looking for
 it. If you find yourself reading the code under test to decide what to assert, stop: that is
 the failure mode this role exists to prevent. This is not only a rule you are asked to follow -
-a hook denies your own Read, Grep and Glob calls against a main source anywhere in this repo.
+a hook denies your own Read, Grep and Glob calls against a main source anywhere in this repo, and
+against anything outside it but your brief.json and the .log and .rc files in <scratch>/<TASK-ID>,
+each read by its own path.
 Your Bash is an allowlist, not a blocklist: a command is denied unless it is one of a small
 set of shapes you are known to need - the build/test commands the gates recipe prescribes,
 git status/add (test paths only)/commit, ls, and reading a test source with cat, head, tail,

@@ -17,7 +17,8 @@ def _choose(params, body, query):
     validated, refused when routing.toml changed since the page loaded it, and
     the replaced file kept as a history version."""
     body = body or {}
-    text = tomlout.dumps(routing.preset_document(str(body.get("name") or "")))
+    text = tomlout.edited(files.read("routing")["text"],
+                          routing.preset_document(str(body.get("name") or "")))
     files.validate("routing", text)
     files.save("routing", text, body.get("hash"))
     return _view()

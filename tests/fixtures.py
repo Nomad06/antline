@@ -1,6 +1,7 @@
 """Shared fixtures: install an example harness into the current PPL_HOME."""
 import copy
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -73,6 +74,22 @@ def render_skill_to(directory, name="example-maven"):
         else:
             os.environ["PPL_HOME"] = saved
     return Path(directory) / "pipeline"
+
+
+def run_gate_recipe(gates, check, scratch, values, env=None):
+    """Run the shell lines the rendered gates reference gives for one gate, up to its evidence
+    line, in bash with `values` for the placeholders. Returns what its rc file holds."""
+    from ppl import os_sandbox
+    before = gates[:gates.index("ppl evidence add --check %s " % check)]
+    lines = before[before.rindex("\n#"):].split("\n", 2)[2]
+    evidence = gates[len(before):].split("\n\n", 1)[0]
+    rc = re.search(r"--rc (\S+)", evidence).group(1)
+    for old, new in [(str(os_sandbox.scratch_root()), scratch), *values.items()]:
+        lines, rc = lines.replace(old, new), rc.replace(old, new)
+    Path(rc).parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["bash", "-c", lines], check=True, capture_output=True,
+                   env=dict(os.environ, **(env or {})))
+    return Path(rc).read_text(encoding="utf-8").strip()
 
 
 # The data root a size test measures the rendered skill at. The throwaway home's path
@@ -176,14 +193,16 @@ def lane_settings(task_id):
 
 def bind_lane(task_id, repo, worktree=None, lane=1, harness="example-maven",
               session_id="00000000-0000-4000-8000-000000000001", branch=None, settings=True,
-              risk=None):
+              risk=None, default_branch=None):
     """Register a lane for `task_id` and create its start directory, as `ppl lane` leaves them.
     The entry is written directly with the given lane number, and the start directory gets the
     lane's record lane.json (its worktree, checkout and `branch`) and, with `settings`, its
     settings.json (lane_settings). An installed harness is copied to <start>/harness/<harness>,
     what `ppl lane` exports, and the machine's routing.toml to <start>/routing.toml, the copy
     `ppl lane` freezes (D15). `risk` is recorded as `ppl lane --risk` records it, and left
-    out as a lane started without the flag, or before it existed, leaves it. Returns the entry."""
+    out as a lane started without the flag, or before it existed, leaves it. `default_branch`
+    is recorded as `ppl lane` records the project's, and left out as a lane started before it
+    was recorded leaves it. Returns the entry."""
     from ppl import lanes, store
     start = lanes.start_dir(task_id)
     start.mkdir(parents=True, exist_ok=True)
@@ -205,6 +224,8 @@ def bind_lane(task_id, repo, worktree=None, lane=1, harness="example-maven",
               "session_id": session_id, "pid": None, "started": store.now()}
     if risk is not None:
         record["risk"] = risk
+    if default_branch is not None:
+        record["default_branch"] = default_branch
     kept = [item for item in lanes.read() if item.get("task") != task_id]
     store.write_json(lanes.registry_path(), {"version": 1, "lanes": kept + [record]})
     return record

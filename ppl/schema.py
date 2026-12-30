@@ -55,6 +55,30 @@ def require(obj, spec, what):
                            "%s field %r must be %s" % (what, field, kind.__name__))
 
 
+def validate_boundary(write, forbid, what):
+    """The write and forbid lists of a brief or of `ppl boundary set`: lists of globs, at least
+    one to write and none in both. A "**" to write is refused: it matches every path in the
+    tree, which makes the done gate's diff-boundary check (condition 4, R-DONE-DIFF-BOUNDARY)
+    true for any diff, and `ppl boundary set` can be called after a verdict already passed.
+    That closes the vacuous case, a merely too wide glob is not judged
+    [R-BOUNDARY-SET-NO-WILDCARD] [R-BOUNDARY-SET-DISJOINT]."""
+    for name, globs in (("write", write), ("forbid", forbid)):
+        if not isinstance(globs, list) or not all(isinstance(g, str) and g.strip() for g in globs):
+            raise PplError("SCHEMA_INVALID", "%s %s boundary must be a list of globs, got %r"
+                           % (what, name, globs))
+    if not write:
+        raise PplError("SCHEMA_INVALID", "%s write boundary must not be empty" % what)
+    if "**" in write:
+        raise PplError("SCHEMA_INVALID",
+                       "%s write boundary must not include '**' - that matches every path in "
+                       "the tree and makes the done gate's diff-boundary check unconditionally "
+                       "true" % what)
+    overlap = set(write) & set(forbid)
+    if overlap:
+        raise PplError("SCHEMA_INVALID",
+                       "%s write and forbid lists overlap: %s" % (what, ", ".join(sorted(overlap))))
+
+
 def validate_brief(brief):
     require(brief, BRIEF_FIELDS, "brief")
     if not brief["acceptance"]:
@@ -72,12 +96,7 @@ def validate_brief(brief):
         raise PplError("SCHEMA_INVALID",
                        "every acceptance id must be a non-empty string, not an object, a "
                        "list, or blank text - got %r" % (brief["acceptance"],))
-    if not brief["allowed_write_paths"]:
-        raise PplError("SCHEMA_INVALID", "brief write boundary must not be empty")
-    overlap = set(brief["allowed_write_paths"]) & set(brief["forbidden_paths"])
-    if overlap:
-        raise PplError("SCHEMA_INVALID",
-                       "write and forbid lists overlap: %s" % ", ".join(sorted(overlap)))
+    validate_boundary(brief["allowed_write_paths"], brief["forbidden_paths"], "brief")
     if not brief["name_contract"]:
         raise PplError("SCHEMA_INVALID",
                        "brief name_contract must not be empty - it is the frozen method "

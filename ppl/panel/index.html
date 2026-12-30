@@ -1,6 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>antline runs</title>
+<link rel="icon" href="data:,">
 <style>
   :root { --paper: #f6f6f3; --surface: #ffffff; --sunk: #f0efea; --ink: #211915; --muted: #6b5f56; --line: #e2ded7;
           --trail: #b4a89c; --amber: #e5a019; --amber-ink: #8a5800; --formica: #b0351c; --formica-soft: #fbebe6;
@@ -40,7 +41,17 @@
 <div id="status" hidden></div>
 <div id="runs" class="empty">loading...</div>
 <script>
-const HEADERS = { "Content-Type": "application/json", "X-PPL": "1" };
+function headers() {
+  // The token the link of ppl serve left in this origin's storage, read again
+  // for every request, since a restart of ppl serve makes a new one.
+  let token = "";
+  try {
+    token = window.localStorage.getItem("ppl-token") || "";
+  } catch (err) {
+    token = "";
+  }
+  return { "Content-Type": "application/json", "X-PPL": token };
+}
 
 // task_id -> { open, offset, text, pending }. offset is the opaque byte
 // offset the server last handed back for that run's log.jsonl; it is only
@@ -72,7 +83,7 @@ function encodePath(taskId) {
 }
 
 async function post(path, body) {
-  const res = await fetch(path, { method: "POST", headers: HEADERS, body: JSON.stringify(body || {}) });
+  const res = await fetch(path, { method: "POST", headers: headers(), body: JSON.stringify(body || {}) });
   const data = await res.json();
   if (!res.ok) { alert(data.error_code + ": " + data.message); }
   return data;
@@ -124,6 +135,7 @@ function renderErrorRow(run) {
     '<div class="needs">NEEDS YOU: ' + esc(run.needs_you) + "</div>" +
     "<div>" +
       '<button class="danger" data-command="destroy">destroy</button>' +
+      '<button data-command="sigterm">sigterm</button>' +
     "</div>" +
   "</div>";
 }
@@ -185,7 +197,7 @@ async function restoreOpenLogs(host) {
     if (entry.pending) continue; // a click's own opening fetch is already in flight
     entry.pending = true;
     try {
-      const data = await (await fetch("/api/runs/" + encodePath(task) + "/log?offset=" + entry.offset)).json();
+      const data = await (await fetch("/api/runs/" + encodePath(task) + "/log?offset=" + entry.offset, { headers: headers() })).json();
       // Identity + intent: the operator may have closed this pane (or
       // closed and reopened it, swapping in a different entry object)
       // while this fetch was in flight. Only a fetch that is still for
@@ -206,11 +218,12 @@ async function restoreOpenLogs(host) {
   }
 }
 
-function showStaleNotice() {
+function showStaleNotice(reason) {
   const el = document.getElementById("status");
   const now = new Date();
   const pad = (n) => String(n).padStart(2, "0");
-  el.textContent = "last update failed at " + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+  el.textContent = "last update failed at " + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds()) +
+    (reason ? ": " + reason : "");
   el.hidden = false;
 }
 
@@ -228,7 +241,14 @@ async function refresh() {
   try {
     let runs;
     try {
-      runs = await (await fetch("/api/runs")).json();
+      const res = await fetch("/api/runs", { headers: headers() });
+      runs = await res.json();
+      if (!res.ok) {
+        // Refused, not empty: after a restart of ppl serve this browser
+        // still holds the session before it.
+        showStaleNotice(runs.message);
+        return;
+      }
     } catch (err) {
       // A dead server must not look like a healthy, merely idle one: the
       // last-known rows stay on screen (losing that context on a blip
@@ -276,7 +296,13 @@ document.addEventListener("click", async (event) => {
     const fresh = { open: true, offset: 0, text: "", pending: true };
     logState[task] = fresh;
     try {
-      const data = await (await fetch("/api/runs/" + encodePath(task) + "/log?offset=" + fresh.offset)).json();
+      const res = await fetch("/api/runs/" + encodePath(task) + "/log?offset=" + fresh.offset, { headers: headers() });
+      const data = await res.json();
+      if (!res.ok) {
+        if (logState[task] === fresh) delete logState[task];
+        alert(data.error_code + ": " + data.message);
+        return;
+      }
       // Identity + intent, same as restoreOpenLogs: the operator may have
       // clicked close (fresh.open false) - or close then open again,
       // which replaces logState[task] with a different entry object -

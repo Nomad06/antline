@@ -6,10 +6,12 @@ from .jobs import JOBS
 
 
 def _run(params, body, query):
-    step = params["step"]
+    step, body = params["step"], body or {}
     wizard.check_step(step)
-    answers = wizard.check_answers((body or {}).get("answers", {}))
-    return {"job": JOBS.start("setup", lambda emit: wizard.run_step(step, answers, emit))}
+    answers, routing_hash = wizard.check_answers(body.get("answers", {})), body.get("hash")
+    wizard.check_routing_hash(answers, routing_hash)
+    return {"job": JOBS.start("setup", lambda emit: wizard.run_step(step, answers, emit,
+                                                                    routing_hash))}
 
 
 def register(router):

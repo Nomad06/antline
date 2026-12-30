@@ -234,7 +234,9 @@ export function HarnessForm({ draft, extras, mode, saveLabel, onSave, nameLocked
     ${flagged ? html`<label class="check"><input type="checkbox" checked=${acked} onChange=${(e) => setAcked(e.target.checked)} />
       I checked the commands marked check, install them as they are</label>` : null}
     <${Button} primary busy=${busy} disabled=${!canSave} onClick=${() => save(false)}>${saveLabel || "Install the harness"}<//>
-    ${replaceable ? html`<${Button} busy=${busy} disabled=${!canSave} onClick=${() => save(true)}>Replace the installed harness<//>` : null}
+    ${replaceable ? html`<${Notice} kind="warn">Replacing moves the installed harness, with its lessons, role notes
+      and git history, to ~/.ppl/harnesses/.replaced. For the same checkout, lessons and role notes this one lacks are carried over.<//>
+      <${Button} busy=${busy} disabled=${!canSave} onClick=${() => save(true)}>Replace the installed harness<//>` : null}
     ${error ? html`<${Notice} kind="error">${error}<//>` : null}
   </div>`;
 }

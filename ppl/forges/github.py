@@ -5,7 +5,7 @@ import re
 import subprocess
 
 from .. import os_sandbox
-from . import read_fragment
+from . import flags_before, read_fragment
 
 KIND = "github"
 VOCABULARY = {"noun": "pull request", "short": "PR", "id_word": "number"}
@@ -30,34 +30,26 @@ _NO_SUBSTITUTION = "command substitution in a gh pr call is refused"
 # the shell unquotes `"merge"` before gh sees it. A verb produced by a command
 # substitution cannot be read lexically, so a substitution anywhere in a gh pr
 # call is refused.
-# The flag grammar is unambiguous and atomic: a value is one shell word (quoted
-# pieces, backslash escapes and bare runs glued together, each piece told apart
-# by its first character and matched possessively), and a parsed flag is never
-# re-split. An ambiguous grammar backtracks exponentially, a 128-character decoy
-# took 11 s, and a hook that runs past its timeout denies nothing. A short flag
-# may carry its value glued on (`-Ro/r`), as gh accepts. After `=` any word, or
-# none, is a value. A spaced value sits after any whitespace, may not be a flag
-# itself (`-` and `-1` are values, so `--draft -R o/r` is two flags) and may not
-# be the verb itself (so `--x merge` is a value-less flag before the verb).
-_WORD_PIECE = r"(?:'[^']*'|\"(?:[^\"\\]|\\[\s\S])*+\"|\\[\s\S]|[^\s'\"\\]+)"
-_WORD = _WORD_PIECE + "++"
-_FLAG = (r"(?>(?:-[A-Za-z]" + _WORD_PIECE + r"*+|--[A-Za-z-]+)"
-         r"(?:=" + _WORD_PIECE + r"*+|\s+(?![\"']?merge\b)(?!-[A-Za-z-])" + _WORD + r")?)")
+# The other patterns read one command, up to the next separator, and commit to the first
+# call there, since what follows a later call follows the first one too. Tried again at
+# every call they read a command of many calls in the square of its length.
+_COMMAND = r"(?:^|[;&|])(?>[^;&|]*?\bgh\s+%s\b)"
+_PR, _API, _GRAPHQL = (_COMMAND % words for words in ("pr", "api", r"api\s+graphql"))
 _DENIED_BASH = (
-    (re.compile(r"\bgh\s+pr\s+(?>(?:" + _FLAG + r"\s+)*)[\"']?merge\b"), _NO_MERGE),
-    (re.compile(r"\bgh\s+pr\b[^;&|]*(?:\$\(|`)"), _NO_SUBSTITUTION),
-    (re.compile(r"\bgh\s+api\b[^;&|]*pulls/\d+/merge\b"), _NO_MERGE),
-    (re.compile(r"\bgh\s+api\s+graphql\b[^;&|]*(?:mergePullRequest|enablePullRequestAutoMerge)\b"),
+    (re.compile(r"\bgh\s+pr\s+" + flags_before("merge") + r"(?:[\"']?merge\b|-)"),
      _NO_MERGE),
-    # Commits to the first `review` of the segment: an approve flag after any
-    # later one is after the first too, and re-trying every `review` was cubic.
-    (re.compile(r"\bgh\s+pr\b(?>[^;&|]*?\breview\b)[^;&|]*?"
+    (re.compile(_PR + r"[^;&|]*?(?:\$\(|`)"), _NO_SUBSTITUTION),
+    (re.compile(_API + r"[^;&|]*?pulls/\d+/merge\b"), _NO_MERGE),
+    (re.compile(_GRAPHQL + r"[^;&|]*?(?:mergePullRequest|enablePullRequestAutoMerge)\b"),
+     _NO_MERGE),
+    # commits to the first `review` too: re-trying every one was cubic
+    (re.compile(_PR + r"(?>[^;&|]*?\breview\b)[^;&|]*?"
                 r"(?:--approve\b|(?<=\s)-[A-Za-z]*a[A-Za-z]*\b)"),
      _NO_APPROVE),
-    (re.compile(r"\bgh\s+api\b[^;&|]*\bevent=[\"']?APPROVE\b", re.IGNORECASE), _NO_APPROVE),
-    (re.compile(r"\bgh\s+api\s+graphql\b[^;&|]*(?:addPullRequestReview|submitPullRequestReview)\b"),
+    (re.compile(_API + r"[^;&|]*?\bevent=[\"']?APPROVE\b", re.IGNORECASE), _NO_APPROVE),
+    (re.compile(_GRAPHQL + r"[^;&|]*?(?:addPullRequestReview|submitPullRequestReview)\b"),
      _NO_APPROVE),
-    (re.compile(r"\bgh\s+api\s+graphql\b[^;&|]*resolveReviewThread\b"), _NO_RESOLVE),
+    (re.compile(_GRAPHQL + r"[^;&|]*?resolveReviewThread\b"), _NO_RESOLVE),
 )
 # The responder never reaches GitHub, it reads the change with local git. The
 # shape format cannot bind `-C` to the active run's repo, since a shape row is
@@ -90,6 +82,18 @@ def role_tools(role, settings):
 
 def denied_tools(settings):
     return dict(_DENIED)
+
+
+def denied_call(operation, arguments):
+    """Why the MCP `operation` with `arguments` merges, approves or resolves, or None. The
+    official server's pull_request_review_write takes the verb as an argument."""
+    why = _DENIED.get("mcp__github__" + operation)
+    if why is None and operation == "pull_request_review_write":
+        if str(arguments.get("event")).upper() == "APPROVE":
+            why = _NO_APPROVE
+        elif arguments.get("method") == "resolve_thread":
+            why = _NO_RESOLVE
+    return why
 
 
 def denied_bash():

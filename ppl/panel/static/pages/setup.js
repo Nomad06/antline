@@ -43,9 +43,8 @@ function ModelsStep({ mode, done }) {
     setInfo(data);
     setTiers(Object.fromEntries(Object.entries(data.tiers).map(([tier, entry]) => [tier, entry.model])));
   };
-  useEffect(() => {
-    get("/api/routing/presets").then(show, (e) => setError(e.message));
-  }, []);
+  const load = () => get("/api/routing/presets").then(show, (e) => setError(e.message));
+  useEffect(() => { load(); }, []);
   if (!info) {
     return error ? html`<${Notice} kind="error">${error}<//>` : html`<p class="muted">Loading...</p>`;
   }
@@ -54,7 +53,14 @@ function ModelsStep({ mode, done }) {
     return post("/api/routing/preset", { name, hash: info.routing_hash }).then(show, (e) => setError(e.message));
   };
   const answers = { verify: "yes" };
-  Object.entries(tiers).forEach(([tier, model]) => { answers["tier." + tier] = model; });
+  Object.entries(tiers).forEach(([tier, model]) => {
+    if (model !== info.tiers[tier].model) answers["tier." + tier] = model;
+  });
+  const verify = async () => {
+    // The step saves the models before it probes them, so whatever the probes said the page
+    // starts again from the file. A refused save leaves what was typed in the page.
+    if ((await step.run(answers, info.routing_hash)) !== "CHANGED_ON_DISK") load();
+  };
   return html`<div>
     <div class="cards">${info.presets.map((preset) => html`
       <button class=${"card" + (info.current === preset.name ? " on" : "")} onClick=${() => choose(preset.name)}>
@@ -65,7 +71,7 @@ function ModelsStep({ mode, done }) {
     ${error ? html`<${Notice} kind="error">${error}<//>` : null}
     ${mode === "expert" ? html`<div class="grid">${Object.keys(tiers).sort().map((tier) => html`
       <${Field} label=${"Model for tier " + tier}><input value=${tiers[tier]} onInput=${(e) => setTiers(Object.assign({}, tiers, { [tier]: e.target.value }))} /><//>`)}</div>` : null}
-    <${Button} primary busy=${step.busy} onClick=${() => step.run(answers)}>Verify the models<//>
+    <${Button} primary busy=${step.busy} disabled=${!Object.values(tiers).every((model) => model.trim())} onClick=${verify}>Verify the models<//>
     <p class="help">One short probe per model, about a cent in all. A run cannot start until every model it uses answers.</p>
     <${Outcome} step=${step} />
   </div>`;

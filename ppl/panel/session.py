@@ -1,15 +1,19 @@
-"""The studio's session: one random token per `ppl serve` start, carried in
-an HttpOnly cookie, plus the Host and body checks every request passes. The
-token is the only thing that tells the studio's own pages from any other
-page in the same browser, so every route asks for it."""
+"""The studio's session: two random values per `ppl serve` start, plus the
+Host and body checks every request passes. The token is in the link `ppl
+serve` prints. The studio's pages keep it in the storage of their own origin,
+which no other port can read, and send it in X-PPL with every request for
+data. A page load carries a cookie only, and a browser sends a cookie of
+127.0.0.1 to every port there, so the cookie is a value of its own that opens
+the studio's own files and nothing else [R-STUDIO-SESSION-TOKEN]."""
 import secrets
 
 COOKIE = "ppl_session"
-_state = {"token": None, "port": None}
+_state = {"token": None, "cookie": None, "port": None}
 
 
 def start(port):
     _state["token"] = secrets.token_urlsafe(32)
+    _state["cookie"] = secrets.token_urlsafe(32)
     _state["port"] = port
     return _state["token"]
 
@@ -26,12 +30,15 @@ def url():
     return "http://127.0.0.1:%d/?t=%s" % (_state["port"], _state["token"])
 
 
-def matches(given):
-    """compare_digest raises on a non-ASCII str, and a token is always ASCII,
-    so anything else is refused before the comparison."""
-    expected = _state["token"]
+def _same(given, expected):
+    """compare_digest raises on a non-ASCII str, and both values are always
+    ASCII, so anything else is refused before the comparison."""
     return (bool(expected) and isinstance(given, str) and given.isascii()
             and secrets.compare_digest(given, expected))
+
+
+def matches(given):
+    return _same(given, _state["token"])
 
 
 def _cookie_values(headers):
@@ -48,8 +55,12 @@ def _cookie_values(headers):
     return values
 
 
-def has_session(headers):
-    return any(matches(value) for value in _cookie_values(headers))
+def has_cookie(headers):
+    return any(_same(value, _state["cookie"]) for value in _cookie_values(headers))
+
+
+def has_token(headers):
+    return matches(headers.get("X-PPL"))
 
 
 def host_ok(headers):
@@ -71,4 +82,4 @@ def json_body(headers):
 
 
 def cookie_header():
-    return "%s=%s; Path=/; HttpOnly; SameSite=Strict" % (COOKIE, _state["token"])
+    return "%s=%s; Path=/; HttpOnly; SameSite=Strict" % (COOKIE, _state["cookie"])

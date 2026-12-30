@@ -46,13 +46,21 @@ class TestReviewLedger(unittest.TestCase):
 
     def test_approval_state_current_on_matching_sha(self):
         review.set_mr(self.task, 1, "u")
-        review.set_approval(self.task, "abc")
-        self.assertEqual(review.approval_state(self.task, "abc"), "current")
+        review.set_approval(self.task, "a" * 40)
+        self.assertEqual(review.approval_state(self.task, "a" * 40), "current")
 
     def test_approval_state_stale_after_head_moves(self):
         review.set_mr(self.task, 1, "u")
-        review.set_approval(self.task, "abc")
-        self.assertEqual(review.approval_state(self.task, "def"), "stale")
+        review.set_approval(self.task, "a" * 40)
+        self.assertEqual(review.approval_state(self.task, "b" * 40), "stale")
+
+    def test_an_approval_of_no_full_sha_is_refused(self):
+        # it is compared with the head's full sha, so anything else reads as stale for ever
+        for sha in ("abc", "a" * 12, "HEAD", "a" * 41, "g" * 40, "A" * 40, "", None):
+            with self.subTest(sha=sha), self.assertRaises(PplError) as caught:
+                review.set_approval(self.task, sha)
+            self.assertEqual(caught.exception.code, "SCHEMA_INVALID")
+        self.assertIsNone(run.load(self.task)["mr"]["approved_sha"])
 
     def test_reply_is_recorded_per_thread_and_sha(self):
         review.record_reply(self.task, "t1", "abc", "NEEDS_REPLY_ONLY")
@@ -65,6 +73,25 @@ class TestReviewLedger(unittest.TestCase):
         review.record_reply(self.task, "t1", "abc", "NEEDS_REPLY_ONLY")
         pending = review.pending(self.task, threads, "abc")
         self.assertEqual([t["id"] for t in pending], ["t2"])
+
+    def test_an_answered_review_text_does_not_come_back_with_a_new_sha(self):
+        # rule: R-REVIEW-NO-DOUBLE-REPLY
+        # nobody can reply under a review's own text, so no newer note ever says it was answered
+        remark = {"id": "1", "author": "alice", "last_author": "alice", "note_count": 1,
+                  "last_note_id": "1"}
+        text = dict(remark, id="review-1", kind="review")
+
+        def named(sha):
+            return [thread["id"] for thread in review.pending(self.task, [text, remark], sha)]
+        self.assertEqual(named("aaa"), ["review-1", "1"])
+        for ident in ("review-1", "1"):
+            review.record_reply(self.task, ident, "aaa", "NEEDS_CODE_CHANGE", "1")
+        self.assertEqual(named("aaa"), [])
+        # the commit that should hold the change is checked against the remark once more
+        self.assertEqual(named("bbb"), ["review-1", "1"])
+        for ident in ("review-1", "1"):
+            review.record_reply(self.task, ident, "bbb", "NEEDS_REPLY_ONLY", "1")
+        self.assertEqual(named("ccc"), ["1"])
 
     def test_pending_excludes_resolved_threads(self):
         threads = [{"id": "t3", "author": "reviewer"},

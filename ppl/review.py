@@ -47,7 +47,16 @@ def set_mr(task_id, iid, url, author=None):
     return state
 
 
+# what `git rev-parse` prints for a commit, in a SHA-1 or a SHA-256 repository
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
 def set_approval(task_id, sha):
+    """Record the approval of `sha`. approval_state compares it with the head's full sha, so a
+    short one or a branch name would read as stale for ever."""
+    if not sha or not _FULL_SHA_RE.fullmatch(sha):
+        raise PplError("SCHEMA_INVALID", "--sha must be the approved commit's full sha, 40 or 64 "
+                       "lower-case hexadecimal digits, got %r" % sha)
     state = run.load(task_id)
     state["mr"]["approved_sha"] = sha
     run.save(state)
@@ -143,6 +152,15 @@ def already_answered(task_id, thread_id, sha, last_note_id=None):
     if given_note_id is None or recorded_note_id is None:
         return True
     return recorded_note_id == given_note_id
+
+
+def _text_answered(task_id, thread_id):
+    """True once a review's own text (a thread of kind "review", ppl/forges/github_fetch.py)
+    was answered on any SHA. Nobody can reply under it, so no newer note ever says so, and it
+    would come back with every new SHA. A change to make is no answer yet: the text comes back
+    with the SHA that should hold the change."""
+    return any(record.get("classification") != "NEEDS_CODE_CHANGE"
+               for record in _ledger(task_id).get(thread_id, {}).values())
 
 
 def _resolve_author(state, author):
@@ -257,6 +275,8 @@ def pending(task_id, threads, sha, author=_AUTHOR_NOT_GIVEN):
         if _is_own_reply(state, thread, resolved_author):
             continue
         if already_answered(task_id, thread["id"], sha, thread.get("last_note_id")):
+            continue
+        if thread.get("kind") == "review" and _text_answered(task_id, thread["id"]):
             continue
         out.append(thread)
     return out

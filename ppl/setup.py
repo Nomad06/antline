@@ -4,6 +4,7 @@ so a quit resumes at the first step not done. Interactive answers come from
 `read`, non-interactive ones from `answers`, both through Prompter. Every
 file the wizard writes is a plain file the user can edit afterwards."""
 import copy
+import itertools
 import json
 import os
 import shlex
@@ -11,10 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from . import (config, doctor, escape_git, forges, harness, lane_harness, models, os_sandbox,
-               paths, routing, tomlout, trackers)
+from . import (config, doctor, escape_git, forges, harness, lane_harness, memory, models,
+               os_sandbox, paths, routing, tomlout, trackers)
 from .errors import PplError
 
 STEPS = ("paths", "claude", "models", "harness", "forge", "apply")
@@ -119,16 +121,20 @@ def hook_entries(code_root, task_id=None):
     directory of the installed package or the clone, run by the interpreter
     running this setup. With `task_id` each command ends in ` --task <id>`, the run a lane's
     hooks belong to. Bare python3 is whatever the PATH Claude Code spawns
-    hooks with finds first, and one older than 3.11 cannot run the hooks."""
+    hooks with finds first, and one older than 3.11 cannot run the hooks. In a lane a guard
+    that cannot start, dies or runs past its timeout blocks the call: Claude Code 2.1.295 and
+    newer reads onFailure, an older one ignores it and allows the call."""
     hooks_dir = Path(os.path.abspath(code_root)) / "hooks"
+    on_failure = {} if task_id is None else {"onFailure": "block"}
 
-    def entry(matcher, script):
+    def entry(matcher, script, more=()):
         command = "%s %s" % (shlex.quote(sys.executable), shlex.quote(str(hooks_dir / script)))
         if task_id is not None:
             command += " --task %s" % shlex.quote(task_id)
         return {"matcher": matcher,
-                "hooks": [{"type": "command", "command": command, "timeout": _HOOK_TIMEOUT_SECONDS}]}
-    return {"PreToolUse": entry(doctor.RECOMMENDED_MATCHER, doctor.GUARD_MARKER),
+                "hooks": [dict({"type": "command", "command": command,
+                                "timeout": _HOOK_TIMEOUT_SECONDS}, **dict(more))]}
+    return {"PreToolUse": entry(doctor.RECOMMENDED_MATCHER, doctor.GUARD_MARKER, on_failure),
             "SubagentStart": entry("", DISPATCH_MARKER),
             "SubagentStop": entry("", USAGE_MARKER),
             "Stop": entry("", SESSION_MARKER),
@@ -360,8 +366,13 @@ def _step_claude(p):
         p.emit("left %s" % item)
 
 
-def _step_models(p, probe):
+def _step_models(p, probe, routing_hash=None):
+    """`routing_hash` is the sha256 of the routing.toml the answers were made from, the one on
+    disk when the step starts when None. A model is saved over that content alone, and the
+    content it replaces is kept, as every studio save is [R-STUDIO-CHANGED-ON-DISK]."""
+    from .studio import files
     config.ensure()
+    loaded = files.read("routing")
     doc = routing.load(unfilled=True, path=paths.machine_routing_file())
     tiers = routing.tiers(doc)
     unknown = sorted(key[len(TIER_PREFIX):] for key in p.answers
@@ -376,7 +387,7 @@ def _step_models(p, probe):
             entry["model"] = model
             changed = True
     if changed:
-        paths.machine_routing_file().write_text(tomlout.dumps(doc), encoding="utf-8")
+        files.save("routing", tomlout.edited(loaded["text"], doc), routing_hash or loaded["hash"])
     verify = p.ask("verify", "Verify the models now, one cheap probe per model? yes/no", "yes",
                    choices=_YES + _NO)
     binary = config.section("claude").get("binary") or "claude"
@@ -485,11 +496,38 @@ def _keep_installed(p, candidate, name, current, problem):
                            % (name, problem, name))
         raise PplError("SETUP_INCOMPLETE", "harness %s is already installed, pass harness_from=%s "
                        "to keep it or remove it first" % (name, name))
+    p.emit("replacing it moves the installed harness, with its lessons, notes and history, to %s"
+           % (paths.harnesses_dir() / ".replaced"))
     keep = p.ask("replace_harness", "Replace installed harness %s? yes/no" % name, "no",
                  choices=_YES + _NO) in _NO
     if keep:
         p.emit("kept the installed harness %s as it is" % name)
     return keep
+
+
+def _retired_dir(name):
+    """Where the installed harness `name` goes when another replaces it: a new directory under
+    harnesses/.replaced, a name no harness may have, so nothing lists or loads it."""
+    stem = "%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S"))
+    for number in itertools.count(1):
+        path = paths.harnesses_dir() / ".replaced" / ("%s-%d" % (stem, number))
+        if not os.path.lexists(path):
+            return path
+
+
+def _carry_over(staging, target, candidate, current):
+    """Copy the accepted lessons and the role notes of the installed harness into the staged
+    one that brings none of its own, when both work on the same checkout. Returns their
+    paths."""
+    if current is None or current["repo"]["path"] != candidate["repo"]["path"]:
+        return []
+    carried = []
+    for rel in (memory.FILE,) + harness.NOTE_FRAGMENTS:
+        if (target / rel).is_file() and not os.path.lexists(staging / rel):
+            (staging / rel).parent.mkdir(exist_ok=True)
+            shutil.copyfile(target / rel, staging / rel)
+            carried.append(rel)
+    return carried
 
 
 def _install(p, source, name, installed):
@@ -499,7 +537,8 @@ def _install(p, source, name, installed):
     A plain directory is imported into git (D8) after the answers are written, so
     the harness it installs is committed as it stands and `ppl harness apply` takes it.
     A git source keeps its own history, and answers that change it leave it for the
-    owner to commit."""
+    owner to commit. The harness it replaces is moved aside whole, never deleted: its
+    lessons, notes and history exist nowhere else."""
     target = paths.harness_dir(name)
     staging = paths.harness_dir("%s.replacing" % name)
     shutil.rmtree(staging, ignore_errors=True)
@@ -519,20 +558,22 @@ def _install(p, source, name, installed):
         if installed and _keep_installed(p, candidate, name, current, problem):
             return
         _write_harness(candidate, before)
+        carried = _carry_over(staging, target, candidate, current)
         lane_harness.import_directory(staging, name)
         if not target.exists():
             staging.rename(target)
             return
-        retired = paths.harness_dir("%s.replaced" % name)
-        shutil.rmtree(retired, ignore_errors=True)
+        retired = _retired_dir(name)
+        retired.parent.mkdir(exist_ok=True)
         target.rename(retired)
         try:
             staging.rename(target)
         except OSError:
             retired.rename(target)
             raise
-        shutil.rmtree(retired)
-        p.emit("replaced the installed harness %s" % name)
+        p.emit("replaced the installed harness %s, the old one is kept in %s" % (name, retired))
+        if carried:
+            p.emit("carried over from the old harness: %s" % ", ".join(carried))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -700,10 +741,11 @@ def _check_steps(names, what):
 
 
 def run(steps=None, answers=None, non_interactive=False, read=input, emit=print,
-        probe=None, forge_check=None, tracker_check=None, skip=()):
+        probe=None, forge_check=None, tracker_check=None, skip=(), routing_hash=None):
     """Run the named steps, or every step not done yet (all of them when
     every one is done), in STEPS order. Returns the steps done, skipped and
-    failed, the reason each failed step gave, and whether the user quit."""
+    failed, the reason each failed step gave, and whether the user quit.
+    `routing_hash` goes to the models step."""
     _check_steps(steps or [], "setup")
     _check_steps(skip, "--skip")
     probe = probe or models.probe
@@ -711,7 +753,8 @@ def run(steps=None, answers=None, non_interactive=False, read=input, emit=print,
     tracker_check = tracker_check or _default_tracker_check
     p = Prompter(answers, non_interactive, read, emit)
     handlers = {"paths": lambda: _step_paths(p), "claude": lambda: _step_claude(p),
-                "models": lambda: _step_models(p, probe), "harness": lambda: _step_harness(p),
+                "models": lambda: _step_models(p, probe, routing_hash),
+                "harness": lambda: _step_harness(p),
                 "forge": lambda: _step_forge(p, forge_check, tracker_check),
                 "apply": lambda: _step_apply(p)}
     if steps:

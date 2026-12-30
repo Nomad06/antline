@@ -29,7 +29,8 @@ Each tick, in this order:
 2. Fetch from GitHub: `<!-- include: os/ppl --> review fetch --pr <number>` reads the review
    comments, reviews and thread resolution, writes the threads to a file of the run and prints
    its path, and `<!-- include: os/gh --> pr checks <number> -R <!-- include: os/forge-repo -->` reads CI.
-   <!-- include: os/flag-note -->
+   <!-- include: os/flag-note --> The pull request's conversation comments are not read: tell the
+   owner once that a remark has to be a review or a review comment.
 3. `ppl approval check` - the last line of stdout is a single JSON object,
    `{"approval": "current"|"stale"|"none", "approved_sha": ..., "head_sha": ...}`; parse that
    line and branch on `approval`, not on the human-readable line above it. If it says
@@ -64,6 +65,8 @@ Each tick, in this order:
    - `NEEDS_REPLY_ONLY`: write the draft to `<!-- include: harness/scratch -->/<TASK-ID>/reply-<id>.md` and post it with
      `<!-- include: os/gh --> api repos/<!-- include: os/forge-repo -->/pulls/<number>/comments/<id>/replies -F body=@<!-- include: harness/scratch -->/<TASK-ID>/reply-<id>.md`.
      <!-- include: os/flag-note -->
+     A thread whose id starts with `review-` is the text of a whole review, which GitHub gives
+     no reply route: show its draft to the owner instead, then go on with step 6.
    - `DISAGREE`: do not argue in the thread. Surface the counter-argument to the owner.
    - `NEEDS_OWNER`: surface it and park if it blocks progress.
 6. After posting, `ppl review answered --thread <id> --sha <sha> --classification <c>

@@ -3,6 +3,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # tests/ is not a package, so the helper next to this file is imported
 # by path. It must be imported before PPL_HOME is chosen below.
@@ -81,6 +82,22 @@ class TestSchema(unittest.TestCase):
                 "name_contract": {"Foo.bar": "int"},
             })
         self.assertIn("overlap", ctx.exception.message)
+
+    def test_brief_rejects_a_boundary_that_bounds_nothing_or_holds_no_globs(self):
+        # rule: R-BRIEF-SCHEMA
+        # rule: R-BOUNDARY-SET-NO-WILDCARD
+        brief = {"task_id": "DEMO-1", "purpose": "p", "success_outcome": "s",
+                 "governing_requirements": [], "acceptance": ["AC-1"],
+                 "verification": ["focused-tests"], "open_decisions": [],
+                 "name_contract": {"Foo.bar": "int"}}
+        for write, forbid, words in ((["**"], [], "every path in the tree"),
+                                     (["src/**", "**"], [], "every path in the tree"),
+                                     ([7], [], "write"), (["src/**", " "], [], "write"),
+                                     (["src/**"], [{}], "forbid")):
+            with self.subTest(write=write, forbid=forbid), self.assertRaises(PplError) as ctx:
+                schema.validate_brief(dict(brief, allowed_write_paths=write, forbidden_paths=forbid))
+            self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
+            self.assertIn(words, ctx.exception.message)
 
     def test_brief_rejects_missing_name_contract(self):
         # rule: R-BRIEF-SCHEMA
@@ -263,10 +280,24 @@ class TestRun(unittest.TestCase):
         self.assertIsNone(state["lane"])
         self.assertNotIn("isolated", state)
 
-    def test_init_records_orchestrator_identity(self):
-        state = run.init("DEMO-101", "https://j/DEMO-101", "/tmp/repo")
-        self.assertEqual(state["orchestrator"]["pid"], os.getpid())
-        self.assertTrue(state["orchestrator"]["started_at"])
+    def test_a_start_time_reads_the_same_in_every_time_zone_and_language(self):
+        # ppl lane records it in one environment and ppl serve compares it in another
+        here = run.process_started_at(os.getpid())
+        self.assertTrue(here)
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8",
+                                          "LANG": "de_DE.UTF-8"}):
+            self.assertEqual(run.process_started_at(os.getpid()), here)
+
+    def test_a_state_that_is_not_this_runs_own_is_refused(self):
+        run.init("DEMO-101", "https://j/DEMO-101", "/tmp/repo")
+        run.init("DEMO-1011", "https://j/DEMO-1011", "/tmp/repo")
+        other = run.state_path("DEMO-101").read_text(encoding="utf-8")
+        for text in (other, "[]", "null", '"text"', "{}"):
+            with self.subTest(text=text[:20]):
+                run.state_path("DEMO-1011").write_text(text, encoding="utf-8")
+                with self.assertRaises(PplError) as ctx:
+                    run.load("DEMO-1011")
+                self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
 
     def test_init_twice_is_refused(self):
         # rule: R-INIT-ONCE

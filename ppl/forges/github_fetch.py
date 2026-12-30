@@ -113,6 +113,28 @@ def _threads(comments, resolved):
     return threads
 
 
+def _review_texts(reviews):
+    """The text a reviewer gave a whole review, as a thread of one note: a change asked for only
+    there is in no review comment. It is resolved once the review is dismissed or its author
+    approved after it. An approval's own text asks for nothing, and a PENDING review is not
+    submitted yet."""
+    threads = []
+    for review in reviews:
+        ident, body, state = review.get("id"), review.get("body"), review.get("state")
+        if (not isinstance(ident, int) or isinstance(ident, bool) or not isinstance(body, str)
+                or not body.strip() or state in ("APPROVED", "PENDING")):
+            continue
+        author = _login(review.get("user"))
+        approved = any(later.get("state") == "APPROVED" and _login(later.get("user")) == author
+                       and isinstance(later.get("id"), int) and later["id"] > ident
+                       for later in reviews)
+        threads.append({"id": "review-%d" % ident, "kind": "review", "author": author,
+                        "resolved": state == "DISMISSED" or approved,
+                        "last_note_id": str(ident), "last_author": author, "note_count": 1,
+                        "notes": [_note(review)]})
+    return threads
+
+
 def _review(review):
     return {"id": str(review.get("id")), "author": _login(review.get("user")),
             "state": review.get("state"), "commit_id": review.get("commit_id"),
@@ -121,8 +143,9 @@ def _review(review):
 
 def fetch(repo, pr, runner=None, gh=None):
     """{"fetched_at", "pr", "threads", "reviews"} of pull request `pr` of `repo`, read with
-    `gh` (the pinned gh of the lane this call is in when None). Any gh failure is
-    EXTERNAL_BLOCKED."""
+    `gh` (the pinned gh of the lane this call is in when None). The threads are the review
+    comments' and the reviews' own texts, not the pull request's conversation comments. Any gh
+    failure is EXTERNAL_BLOCKED."""
     import subprocess
     runner = runner or subprocess.run
     if not (isinstance(repo, str) and _REPO.fullmatch(repo)):
@@ -138,5 +161,5 @@ def fetch(repo, pr, runner=None, gh=None):
     graph = _gh(runner, ["api", "graphql", "-f", "query=" + _QUERY % (owner, name, pr)],
                 "the review thread states", gh)
     return {"fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "pr": pr, "threads": _threads(comments, _resolved(graph)),
+            "pr": pr, "threads": _threads(comments, _resolved(graph)) + _review_texts(reviews),
             "reviews": [_review(review) for review in reviews]}

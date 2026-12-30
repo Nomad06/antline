@@ -101,6 +101,16 @@ class TestPresets(panel_client.StudioTestCase):
         params = routing.load()["roles"]["ppl-code-worker"]["params"]
         self.assertEqual(params, {"effort": "medium", "temperature": 0.2})
 
+    def test_a_preset_keeps_the_comments_of_routing_toml(self):
+        config.ensure()
+        for name in ("max", "economy", "balanced"):
+            before = paths.routing_file().read_text(encoding="utf-8").splitlines()
+            routing.apply_preset(name)
+            after = paths.routing_file().read_text(encoding="utf-8").splitlines()
+            comments = [line for line in before if line.startswith("#")]
+            self.assertGreater(len(comments), 5)
+            self.assertEqual([line for line in after if line.startswith("#")], comments, name)
+
     def test_a_preset_replaces_a_provider_and_model_a_role_pinned_itself(self):
         doc = routing.load()
         entry = doc["roles"]["ppl-test-worker"]
@@ -226,7 +236,7 @@ class TestPresets(panel_client.StudioTestCase):
         self.assertEqual(paths.routing_file().read_bytes(), before)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["routing", "preset", "economy"]), 0)
-        self.assertEqual(paths.routing_file().read_text(encoding="utf-8"), tomlout.dumps(document))
+        self.assertEqual(tomllib.loads(paths.routing_file().read_text(encoding="utf-8")), document)
         self.assertFalse((paths.home() / "studio").exists())
 
     LOW_RISK = {
@@ -337,6 +347,7 @@ class TestPresetRoutes(panel_client.StudioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["current"], "economy")
         self.assertEqual(data["routing_hash"], files.read("routing")["hash"])
+        self.assertIn("# A tier names a provider and a model.", files.read("routing")["text"])
 
     def test_a_preset_through_the_api_keeps_the_replaced_routing_as_one_history_version(self):
         before = files.read("routing")

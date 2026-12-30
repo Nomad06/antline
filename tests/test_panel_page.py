@@ -44,8 +44,9 @@ class TestPanelPage(unittest.TestCase):
         # orphaned worktree look exactly like a clean destroy.
         self.assertIn("worktree_error", self.text)
 
-    def test_sends_the_ppl_header(self):
-        self.assertIn('"X-PPL": "1"', self.text)
+    def test_every_request_carries_the_token(self):
+        self.assertIn('"X-PPL": token', self.text)
+        self.assertEqual(self.text.count("fetch("), self.text.count("headers: headers()"))
 
     def test_is_ascii_only(self):
         self.text.encode("ascii")
@@ -299,6 +300,27 @@ class TestPanelPageBehavior(unittest.TestCase):
         self.assertIn(row["task_id"].replace('"', "&quot;"), html)
         self.assertIn("bad json", html)
 
+    def test_an_error_row_can_still_stop_the_session(self):
+        from ppl.panel import server
+        row = server._error_row("DEMO-1", ValueError("bad json"))
+        html = self._node_eval("console.log(renderRun(%s));" % json.dumps(row))
+        self.assertIn('data-command="sigterm"', html)
+
+    def test_a_refused_refresh_keeps_the_rows_and_says_why(self):
+        # ppl serve started again: the page still open holds the old session's cookie
+        out = self._node_eval("""
+const statusEl = { hidden: true, textContent: "" };
+const runsEl = { className: "", innerHTML: "THE ROWS", querySelectorAll: () => [] };
+global.document = { getElementById: (id) => (id === "status" ? statusEl : runsEl) };
+global.fetch = async () => ({ ok: false, status: 403,
+  json: async () => ({ error_code: "SESSION_REQUIRED", message: "start it again <b>" }) });
+refresh().then(() => console.log(JSON.stringify({ status: statusEl, runs: runsEl.innerHTML })));
+""")
+        result = json.loads(out)
+        self.assertEqual(result["runs"], "THE ROWS")
+        self.assertFalse(result["status"]["hidden"])
+        self.assertIn("start it again <b>", result["status"]["textContent"])
+
     def test_stale_fetch_does_not_reopen_a_pane_the_operator_closed(self):
         # Round-2 regression test for the race the review found: open a log
         # pane, close it before the opening fetch resolves, then let that
@@ -368,7 +390,7 @@ async function main() {
 
   // Now resolve the stale opening fetch with content an operator who
   // closed the pane should never see appear.
-  pendingLogFetches[0]({ json: async () => ({ lines: ["late line, should not appear"], next_offset: 42 }) });
+  pendingLogFetches[0]({ ok: true, json: async () => ({ lines: ["late line, should not appear"], next_offset: 42 }) });
   await openPromise;
 
   console.log(JSON.stringify({ hidden: pre.hidden, text: pre.textContent }));

@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # tests/ is not a package, so the helper next to this file is imported
 # by path. It must be imported before PPL_HOME is chosen below.
@@ -238,6 +239,45 @@ class TestWrite(unittest.TestCase):
         self.assertEqual(config.remove("claude", ["workspace", "hooks"]), ["workspace"])
         self.assertEqual(config.load(), {"claude": {"binary": "c"}})
         self.assertEqual(config.remove("claude", ["hooks"]), [])
+
+    def test_a_save_changes_only_the_lines_of_the_keys_it_sets(self):
+        config.ensure()
+        example = paths.config_file().read_text(encoding="utf-8")
+        config.update("claude", {"binary": "/opt/claude"})
+        config.mark_step("claude", "done")
+        config.set_active_harness("demo")
+        config.update("harness", {"pending": "other"})
+        config.remove("harness", ["pending"])
+        self.assertEqual(paths.config_file().read_text(encoding="utf-8"),
+                         example.replace('binary = "claude"', 'binary = "/opt/claude"')
+                         .replace("done = []", 'done = ["claude"]')
+                         .replace('active = ""', 'active = "demo"'))
+
+    def test_a_save_that_fails_leaves_the_file_as_it_was(self):
+        config.ensure()
+        before = paths.config_file().read_bytes()
+        with mock.patch("os.replace", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            config.update("claude", {"binary": "/opt/claude"})
+        self.assertEqual(paths.config_file().read_bytes(), before)
+        self.assertEqual([path.name for path in paths.home().glob(".config.toml*")], [])
+
+    def test_a_save_writes_through_a_linked_file(self):
+        kept = paths.home().parent / "dotfiles.toml"
+        config.ensure()
+        paths.config_file().rename(kept)
+        paths.config_file().symlink_to(kept)
+        config.update("claude", {"binary": "/opt/claude"})
+        self.assertTrue(paths.config_file().is_symlink())
+        self.assertIn('binary = "/opt/claude"', kept.read_text(encoding="utf-8"))
+
+    def test_text_toml_cannot_hold_is_refused_and_the_file_stays_readable(self):
+        config.ensure()
+        before = paths.config_file().read_bytes()
+        with self.assertRaises(PplError) as caught:
+            config.update("claude", {"binary": "/opt/\udc80"})
+        self.assertEqual(caught.exception.code, "SCHEMA_INVALID")
+        self.assertEqual(paths.config_file().read_bytes(), before)
 
     def test_remove_refuses_a_non_table_entry(self):
         paths.home().mkdir(parents=True)

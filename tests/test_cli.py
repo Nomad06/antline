@@ -427,6 +427,38 @@ class TestCli(unittest.TestCase):
         self.assertEqual(json.loads(err)["error_code"], "SCHEMA_INVALID")
         self.assertIn("**", err)
 
+    def test_boundary_set_refuses_what_a_brief_refuses(self):
+        # rule: R-BOUNDARY-SET-DISJOINT
+        init_in_lane("DEMO-6281", "--tracker-url", "u", "--repo", "/tmp/repo",
+             "--harness", "example-maven")
+        for bound, words in (({"write": ["src/**"], "forbid": ["src/**"]}, "overlap: src/**"),
+                             # the brief's name for the list: dropped unread, it forbids nothing
+                             ({"write": ["src/**"], "forbidden_paths": ["src/no/**"]},
+                              "forbidden_paths"),
+                             ({"write": "src/A.java"}, "write"), ({"write": [7]}, "write"),
+                             ({"write": ["src/**"], "forbid": "src/no"}, "forbid")):
+            with self.subTest(bound=bound):
+                code, _, err = call("boundary", "set", write_json_file(bound), "--task", "DEMO-6281")
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(err)["error_code"], "SCHEMA_INVALID")
+                self.assertIn(words, err)
+                self.assertFalse((paths.run_dir("DEMO-6281") / "boundary.json").exists())
+
+    def test_a_budget_amount_that_counts_nothing_is_refused(self):
+        # rule: R-BUDGET-USD
+        init_in_lane("DEMO-6291", "--tracker-url", "u", "--repo", "/tmp/repo",
+             "--harness", "example-maven")
+        for kind, amount in (("dispatch", "nan"), ("retry", "inf"), ("dispatch", "1.5"),
+                             ("retry", "0.5"), ("dispatch", "-1"), ("usd", "nan"), ("usd", "inf")):
+            with self.subTest(kind=kind, amount=amount):
+                code, _, err = call("budget", "spend", kind, amount, "--task", "DEMO-6291")
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(err)["error_code"], "SCHEMA_INVALID")
+        for kind, amount, used in (("dispatch", "2", 2), ("retry", "1.0", 1), ("usd", "0.5", 0.5)):
+            with self.subTest(kind=kind, amount=amount):
+                code, out, err = call("budget", "spend", kind, amount, "--task", "DEMO-6291")
+                self.assertEqual((code, out), (0, "%s used: %s\n" % (kind, used)), err)
+
     def test_boundary_set_still_accepts_a_narrow_glob(self):
         init_in_lane("DEMO-627", "--tracker-url", "u", "--repo", "/tmp/repo",
              "--harness", "example-maven")
@@ -798,6 +830,36 @@ class TestBaselineGuards(unittest.TestCase):
         code, out, _ = call("show", "--task", "DEMO-652", "--json")
         self.assertEqual(json.loads(out)["base_sha"], base)
 
+    def test_a_base_sha_that_is_a_name_is_refused(self):
+        # rule: R-BASELINE-ANCESTOR
+        # HEAD, @ and the run's own branch follow every later commit, so a run recorded at one
+        # of them would diff its work against itself and pass the boundary check with nothing.
+        repo = make_repo()
+        init_in_lane("DEMO-660", "--tracker-url", "u", "--repo", repo, "--harness", "example-maven")
+        call("stage", "enter", "baseline", "--task", "DEMO-660")
+        for name in ("HEAD", "@", "master", "HEAD~0", "--all"):
+            with self.subTest(name=name):
+                code, _, err = call("baseline", "record", write_json_file({"base_sha": name}),
+                                    "--task", "DEMO-660")
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(err)["error_code"], "SCHEMA_INVALID")
+                self.assertIn("commit id", err)
+        self.assertFalse((paths.run_dir("DEMO-660") / "baseline.json").exists())
+        self.assertIsNone(run.load("DEMO-660")["base_sha"])
+
+    def test_a_short_base_sha_is_recorded_as_the_whole_id(self):
+        repo = make_repo()
+        base = head_sha(repo)
+        init_in_lane("DEMO-661", "--tracker-url", "u", "--repo", repo, "--harness", "example-maven")
+        call("stage", "enter", "baseline", "--task", "DEMO-661")
+        short = write_json_file({"base_sha": base[:10].upper(), "note": "kept"})
+        code, out, err = call("baseline", "record", short, "--task", "DEMO-661")
+        self.assertEqual(code, 0, err)
+        self.assertIn(base, out)
+        self.assertEqual(run.load("DEMO-661")["base_sha"], base)
+        stored = json.loads((paths.run_dir("DEMO-661") / "baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored, {"base_sha": base, "note": "kept"})
+
     def test_baseline_is_refused_while_the_run_is_paused(self):
         from ppl import control
         repo = make_repo()
@@ -907,7 +969,7 @@ class TestNextSafeActionAfterArtifactCommands(unittest.TestCase):
         brief_file = write_json_file({
             "task_id": "DEMO-6302", "purpose": "p", "success_outcome": "s",
             "governing_requirements": [], "acceptance": ["AC-1"],
-            "allowed_write_paths": ["**"], "forbidden_paths": [],
+            "allowed_write_paths": ["*.txt"], "forbidden_paths": [],
             "verification": ["focused-tests"], "open_decisions": [],
             "name_contract": {"Foo.bar": "int"},
         })
@@ -931,7 +993,7 @@ class TestNextSafeActionAfterArtifactCommands(unittest.TestCase):
         brief_file = write_json_file({
             "task_id": "DEMO-6303", "purpose": "p", "success_outcome": "s",
             "governing_requirements": [], "acceptance": ["AC-1"],
-            "allowed_write_paths": ["**"], "forbidden_paths": [],
+            "allowed_write_paths": ["*.txt"], "forbidden_paths": [],
             "verification": ["focused-tests"], "open_decisions": [],
             "name_contract": {"Foo.bar": "int"},
         })
@@ -1363,6 +1425,18 @@ class TestUsdCap(unittest.TestCase):
         error = json.loads(err)
         self.assertEqual(error["error_code"], "BUDGET_EXHAUSTED")
         self.assertIn("ppl park", error["message"])
+
+    def test_a_usage_count_that_cannot_be_priced_refuses_and_the_card_says_so(self):
+        # rule: R-BUDGET-USD-CAP
+        self.start("DEMO-6801", 1.0)
+        self.record_usage("DEMO-6801", "many")
+        code, _, err = call("stage", "enter", "baseline", "--task", "DEMO-6801")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(json.loads(err)["error_code"], "SCHEMA_INVALID")
+        code, out, err = call("status", "--task", "DEMO-6801")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Tokens:   unknown, ", out)
+        self.assertIn("usd unknown, ", out)
 
     def test_transition_is_refused_once_priced_usage_reaches_the_cap(self):
         # rule: R-BUDGET-USD-CAP
@@ -1829,6 +1903,18 @@ class TestApplyPatchPatterns(unittest.TestCase):
         self.assertEqual(error["error_code"], "BOUNDARY_VIOLATION")
         self.assertIn("may not write test sources: src/shop/test_cart.py", error["message"])
 
+    def test_apply_patch_judges_a_name_holding_a_carriage_return_whole(self):
+        # rule: R-APPLY-PATCH-BOUNDARY
+        self.init("PATCH-3")
+        (paths.run_dir("PATCH-3") / "boundary.json").write_text(
+            json.dumps({"write": ["src/**"], "forbid": ["src/shop?notes.py"]}), encoding="utf-8")
+        diff = Path(tmphome.mkdtemp(prefix="pplpatch-")) / "p.diff"
+        diff.write_bytes(b"--- /dev/null\n+++ b/src/shop\rnotes.py\n@@ -0,0 +1 @@\n+new\n")
+        code, _, err = call("apply-patch", "--role", "ppl-code-worker", "--diff", str(diff),
+                            "--generation", "1", "--task", "PATCH-3")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err)["error_code"], "BOUNDARY_VIOLATION")
+
     def test_apply_patch_is_refused_when_the_snapshot_is_unreadable(self):
         # rule: R-TEST-PATTERNS-FROM-SNAPSHOT
         snapshot = self.init("PATCH-2")
@@ -1855,7 +1941,7 @@ class TestNameContractSpecRevision(unittest.TestCase):
             "task_id": "DEMO-960", "purpose": purpose, "success_outcome": "s",
             "governing_requirements": governing_requirements or [],
             "acceptance": acceptance or ["AC-1"],
-            "allowed_write_paths": ["**"], "forbidden_paths": [],
+            "allowed_write_paths": ["*.txt"], "forbidden_paths": [],
             "verification": ["focused-tests"], "open_decisions": [],
             "name_contract": name_contract,
         })
@@ -2366,6 +2452,35 @@ class TestBinEntryPoint(unittest.TestCase):
         finally:
             shutil.rmtree(elsewhere, ignore_errors=True)
             shutil.rmtree(env["PPL_HOME"], ignore_errors=True)
+
+    def help_from(self, launcher, cwd):
+        env = fixtures.isolated_env()
+        env.pop("PYTHONPATH", None)
+        return subprocess.run([str(launcher), "--help"], cwd=str(cwd), env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_bin_ppl_runs_no_code_of_the_working_directory(self):
+        # a session runs ppl from a worktree, where anyone's branch can hold a json.py
+        launcher = Path(__file__).resolve().parents[1] / "bin" / "ppl"
+        cwd = Path(tmphome.mkdtemp(prefix="pplcwd-"))
+        (cwd / "ppl").mkdir()
+        for name in ("json.py", "argparse.py", "tomllib.py", "ppl/__init__.py", "ppl/cli.py"):
+            (cwd / name).write_text("open(%r, 'a').write(__name__)\n" % str(cwd / "ran"),
+                                    encoding="utf-8")
+        result = self.help_from(launcher, cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage: ppl", result.stdout)
+        self.assertFalse((cwd / "ran").exists())
+
+    def test_bin_ppl_runs_through_a_link(self):
+        launcher = Path(__file__).resolve().parents[1] / "bin" / "ppl"
+        cwd = Path(tmphome.mkdtemp(prefix="pplcwd-"))
+        (cwd / "bin").mkdir()
+        (cwd / "direct").symlink_to(launcher)
+        (cwd / "bin" / "ppl").symlink_to("../direct")
+        result = self.help_from(cwd / "bin" / "ppl", cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage: ppl", result.stdout)
 
     def test_bin_ppl_under_an_old_python3_names_the_version_it_found(self):
         # The traceback an older python3 gave (No module named 'tomllib') named

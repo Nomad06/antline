@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -76,6 +77,12 @@ class TestStaticFiles(unittest.TestCase):
         text = (STATIC / "pages" / "setup-harness.js").read_text(encoding="utf-8")
         self.assertIn("Draft again (new call)", text)
         self.assertIn("fresh: true", text)
+
+    def test_the_models_step_sends_the_models_typed_and_the_routing_it_started_from(self):
+        # every other tier is left as routing.toml has it, however old the page is
+        text = (STATIC / "pages" / "setup.js").read_text(encoding="utf-8")
+        self.assertIn("model !== info.tiers[tier].model", text)
+        self.assertIn("step.run(answers, info.routing_hash)", text)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed, the syntax check needs it")
     def test_every_module_parses(self):
@@ -264,6 +271,56 @@ console.log(JSON.stringify({
         text = (STATIC / "index.html").read_text(encoding="ascii")
         self.assertIn('<link rel="icon" href="data:,">', text)
 
+    def node(self, script):
+        result = subprocess.run(["node", "--input-type=module", "-e", script],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed, the entry check needs it")
+    def test_the_entry_page_keeps_the_token_and_the_fragment_and_clears_the_address(self):
+        source = (STATIC / "enter.js").read_text(encoding="ascii")
+        page = """
+const kept = {}, went = [];
+globalThis.document = { body: { textContent: "" } };
+globalThis.window = {
+  localStorage: { setItem: (name, value) => { if (%s) throw new Error("blocked"); kept[name] = value; } },
+  location: { search: "?t=abc-_1", hash: "#/setup", replace: (url) => went.push(url) },
+};
+%s
+console.log(JSON.stringify({ kept, went, said: document.body.textContent }));
+"""
+        self.assertEqual(self.node(page % ("false", source)),
+                         {"kept": {"ppl-token": "abc-_1"}, "went": ["/#/setup"], "said": ""})
+        blocked = self.node(page % ("true", source))
+        self.assertEqual((blocked["kept"], blocked["went"]), ({}, []))
+        self.assertIn("storage", blocked["said"])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed, the client check needs it")
+    def test_the_client_sends_the_token_with_every_request(self):
+        scratch = Path(tmphome.mkdtemp(prefix="pplnode-"))
+        copy = scratch / "api.mjs"
+        copy.write_bytes((STATIC / "api.js").read_bytes())
+        sent = self.node("""
+import { get, post, put } from "%s";
+const sent = [];
+let token = "first";
+globalThis.window = { localStorage: { getItem: (name) => (name === "ppl-token" ? token : null) } };
+globalThis.fetch = async (path, options) => {
+  sent.push([options.method, options.headers["X-PPL"], options.headers["Content-Type"] || null]);
+  return { status: 200, ok: true, json: async () => ({}) };
+};
+await get("/api/setup");
+token = "second";
+await post("/api/x");
+await put("/api/x");
+token = null;
+await get("/api/setup");
+console.log(JSON.stringify(sent));
+""" % copy.as_uri())
+        self.assertEqual(sent, [["GET", "first", None], ["POST", "second", "application/json"],
+                                ["PUT", "second", "application/json"], ["GET", "", None]])
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed, the client check needs it")
     def test_the_client_turns_a_stopped_server_into_a_lost_session(self):
         scratch = Path(tmphome.mkdtemp(prefix="pplnode-"))
@@ -336,6 +393,30 @@ class TestStaticRoutes(panel_client.StudioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
         self.assertEqual(body, (STATIC / "pages" / "home.js").read_bytes())
+
+    def test_every_page_runs_the_studios_own_scripts_only_and_is_never_framed(self):
+        for path in ("/", "/runs", "/?t=" + panel_client.ensure_session()):
+            with self.subTest(path=path):
+                _, body, headers = panel_client.call("GET", path)
+                policy = dict(part.strip().split(" ", 1)
+                              for part in headers["Content-Security-Policy"].split(";"))
+                self.assertEqual({name: policy[name] for name in
+                                  ("default-src", "frame-ancestors", "base-uri", "form-action")},
+                                 dict.fromkeys(("default-src", "frame-ancestors", "base-uri",
+                                                "form-action"), "'none'"))
+                self.assertEqual(policy["connect-src"], "'self'")
+                self.assertEqual(headers["X-Frame-Options"], "DENY")
+                for tag in ("script", "style"):
+                    inline = re.findall("<%s>(.*?)</%s>" % (tag, tag), body.decode("ascii"), re.S)
+                    hashes = ["'sha256-%s'" % base64.b64encode(
+                        hashlib.sha256(text.encode("ascii")).digest()).decode("ascii")
+                        for text in inline]
+                    self.assertEqual(policy[tag + "-src"].split(), ["'self'"] + hashes)
+        for path in ("/", "/api/runs", "/static/app.js", "/nope"):
+            with self.subTest(path=path):
+                _, _, headers = panel_client.call("GET", path)
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(headers["Referrer-Policy"], "no-referrer")
 
     def test_a_name_outside_the_manifest_is_not_served(self):
         for path in ("/static/server.py", "/static/pages/../../server.py", "/static/vendor/x.js"):

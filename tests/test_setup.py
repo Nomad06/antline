@@ -170,6 +170,84 @@ class TestNonInteractive(SetupTestCase):
         doc = harness.load("mine")
         self.assertIn("mvn", [shape["argv0"] for shape in doc["guard"]["shape"]])
 
+    LESSON = ('format = 1\n\n[[entry]]\nid = "M-1"\nrole = "ppl-code-worker"\n'
+              'cue = "a migration is added"\nlesson = "Number it after the newest one."\n'
+              'sources = ["DEMO-1:F-1"]\naccepted_at = "2026-11-01T00:00:00Z"\nseen = 1\n'
+              'status = "active"\n')
+
+    def installed_with_lessons(self):
+        """The installed harness with an accepted lesson, a role note of the owner's and a
+        file not committed yet."""
+        setup.run(steps=["paths", "harness"], answers=self.answers, non_interactive=True,
+                  emit=self.lines.append)
+        target = paths.harness_dir("mine")
+        (target / "memory.toml").write_text(self.LESSON, encoding="utf-8")
+        (target / "templates" / "ppl-verifier.part").write_text("Check the audit log.\n",
+                                                                encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "lessons")
+        (target / "draft.md").write_text("not committed\n", encoding="utf-8")
+        return self.git("rev-parse", "HEAD").strip()
+
+    def replace_with(self, source, **answers):
+        self.lines.clear()
+        answers = dict(self.answers, harness_from=str(source), replace_harness="yes", **answers)
+        setup.run(steps=["harness"], answers=answers, non_interactive=True,
+                  emit=self.lines.append)
+        return sorted((paths.harnesses_dir() / ".replaced").iterdir())
+
+    def test_a_replaced_harness_is_kept_whole_and_listed_nowhere(self):
+        head = self.installed_with_lessons()
+        kept = self.replace_with("example-maven")
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].name.startswith("mine-"), kept[0].name)
+        self.assertIn('argv0 = "make"', (kept[0] / "harness.toml").read_text(encoding="utf-8"))
+        self.assertEqual((kept[0] / "memory.toml").read_text(encoding="utf-8"), self.LESSON)
+        self.assertEqual((kept[0] / "draft.md").read_text(encoding="utf-8"), "not committed\n")
+        log = subprocess.run(["git", "-C", str(kept[0]), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(log, head)
+        self.assertEqual(harness.list_names(), ["mine"])
+        self.assertIn(str(kept[0]), "\n".join(self.lines))
+        # a second replacement in the same second keeps the first copy as well
+        self.assertEqual(len(self.replace_with("example-generic")), 2)
+
+    def test_a_replacement_carries_over_the_lessons_and_notes_it_does_not_bring(self):
+        self.installed_with_lessons()
+        self.replace_with("example-maven")
+        target = paths.harness_dir("mine")
+        doc = harness.load("mine")
+        self.assertIn("mvn", [shape["argv0"] for shape in doc["guard"]["shape"]])
+        self.assertEqual([entry["lesson"] for entry in doc["_memory"]],
+                         ["Number it after the newest one."])
+        self.assertEqual((target / "templates" / "ppl-verifier.part").read_text(encoding="utf-8"),
+                         "Check the audit log.\n")
+        # the new harness brings its own note for the code writer
+        example = SOURCE / "defaults" / "harnesses" / "example-maven" / "templates"
+        self.assertEqual((target / "templates" / "ppl-code-worker.part").read_bytes(),
+                         (example / "ppl-code-worker.part").read_bytes())
+        # they are in the import commit, so ppl lane takes the harness as it stands
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertIn("memory.toml", "\n".join(self.lines))
+
+    def test_a_replacement_for_another_checkout_carries_nothing_over(self):
+        self.installed_with_lessons()
+        kept = self.replace_with("example-maven", repo=str(self.repo_root / "other"))
+        self.assertFalse((paths.harness_dir("mine") / "memory.toml").exists())
+        self.assertFalse((paths.harness_dir("mine") / "templates"
+                          / "ppl-verifier.part").exists())
+        self.assertTrue((kept[0] / "memory.toml").is_file())
+
+    def test_a_replacement_with_lessons_of_its_own_keeps_them(self):
+        self.installed_with_lessons()
+        source = Path(tmphome.mkdtemp(prefix="pplharnesssrc-")) / "team"
+        shutil.copytree(SOURCE / "defaults" / "harnesses" / "example-maven", source)
+        own = self.LESSON.replace("Number it after the newest one.", "Ask the owner first.")
+        (source / "memory.toml").write_text(own, encoding="utf-8")
+        self.replace_with(source)
+        self.assertEqual((paths.harness_dir("mine") / "memory.toml").read_text(encoding="utf-8"),
+                         own)
+
     def test_replace_harness_no_keeps_the_installed_harness(self):
         setup.run(answers=self.answers, non_interactive=True, probe=ok_probe,
                   forge_check=ok_forge, emit=self.lines.append)
@@ -298,6 +376,25 @@ class TestNonInteractive(SetupTestCase):
                            probe=probe, emit=self.lines.append)
         self.assertIn("models", result["failed"])
         self.assertNotIn("models", config.steps_state()["done"])
+
+    def test_a_model_typed_at_the_prompt_never_overwrites_an_edit_made_meanwhile(self):
+        # rule: R-STUDIO-CHANGED-ON-DISK
+        config.ensure()
+        path = paths.machine_routing_file()
+
+        def read(prompt):
+            if "tier good" in prompt:
+                path.write_text(path.read_text(encoding="utf-8") + "# edited meanwhile\n",
+                                encoding="utf-8")
+                return "typed"
+            return ""
+        with self.assertRaises(PplError) as caught:
+            setup.run(steps=["models"], non_interactive=False, read=read, probe=ok_probe,
+                      emit=self.lines.append)
+        self.assertEqual(caught.exception.code, "CHANGED_ON_DISK")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# edited meanwhile", text)
+        self.assertNotIn("typed", text)
 
     def test_untouched_tiers_keep_routing_toml_as_copied(self):
         setup.run(steps=["paths", "models"], answers=self.answers, non_interactive=True,
@@ -715,6 +812,16 @@ class TestHookEntries(unittest.TestCase):
                 self.assertEqual(entry["hooks"][0]["type"], "command")
                 self.assertTrue(entry["hooks"][0]["command"].endswith(
                     "ppl_session.py --task DEMO-1"), entry["hooks"][0]["command"])
+
+    def test_a_lanes_guard_that_fails_blocks_the_call(self):
+        # Claude Code allows a call whose hook cannot start, dies or times out, unless the
+        # hook's entry says otherwise. The other hooks record and never decide.
+        for event, entry in setup.hook_entries(SOURCE, "DEMO-1").items():
+            with self.subTest(event=event):
+                self.assertEqual(entry["hooks"][0].get("onFailure"),
+                                 "block" if event == "PreToolUse" else None)
+        # outside a lane a broken guard must not lock unrelated sessions
+        self.assertNotIn("onFailure", setup.hook_entries(SOURCE)["PreToolUse"]["hooks"][0])
 
     def test_each_command_ends_in_the_lanes_task(self):
         for event, entry in setup.hook_entries(SOURCE, "DEMO-1").items():

@@ -221,8 +221,8 @@ class TestMatcher(unittest.TestCase):
 
     def test_the_guarded_names_are_the_cage_surface(self):
         names = doctor.guarded_tool_names()
-        for name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "WebFetch",
-                     "mcp__GitLab-MCP__merge_merge_request",
+        for name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Monitor",
+                     "PowerShell", "WebFetch", "mcp__GitLab-MCP__merge_merge_request",
                      "mcp__atlassian__addCommentToJiraIssue",
                      "mcp__claude_ai_Atlassian_Rovo__addCommentToJiraIssue",
                      "mcp__atlassian_2__addCommentToJiraIssue",
@@ -265,8 +265,9 @@ class TestMatcher(unittest.TestCase):
         # The registration this pipeline shipped with, and the holes it had:
         # the Jira server under its live prefix, the numbered duplicate of the
         # hand-added prefix, the three read tools the test worker's read
-        # isolation acts on, the GitHub MCP tools the forge union denies, and the
-        # Agent tool whose dispatch of ppl-test-worker the leak check reads.
+        # isolation acts on, the GitHub MCP tools the forge union denies, the
+        # Agent tool whose dispatch of ppl-test-worker the leak check reads, and
+        # the two other tools that run a command.
         old = "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__GitLab-MCP__.*|mcp__atlassian__.*"
         write_settings(self.local_path, matchers=(old,))
         result = self.inspect()
@@ -275,7 +276,8 @@ class TestMatcher(unittest.TestCase):
                     if name.startswith("mcp__claude_ai_Atlassian_Rovo")
                     or name.startswith("mcp__atlassian_2__")
                     or name.startswith("mcp__github__")
-                    or name in ("Read", "Grep", "Glob", "Agent", "Task", "WebFetch")]
+                    or name in ("Read", "Grep", "Glob", "Agent", "Task", "WebFetch",
+                                "Monitor", "PowerShell")]
         self.assertGreater(len(expected), 3)
         self.assertEqual(result["local"]["uncovered"], expected)
         for name in ("Read", "Grep", "Glob"):
@@ -315,7 +317,8 @@ class TestMatcher(unittest.TestCase):
         # together they cover.
         write_settings(self.local_path,
                        matchers=(EDITING_TOOLS_ONLY,
-                                 "Bash|Read|Grep|Glob|Agent|Task|WebFetch|mcp__.*"))
+                                 "Bash|Monitor|PowerShell|Read|Grep|Glob|Agent|Task|WebFetch"
+                                 "|mcp__.*"))
         result = self.inspect()
         self.assertEqual(result["matcher"], "ok")
         self.assertEqual(result["local"]["uncovered"], [])

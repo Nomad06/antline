@@ -101,10 +101,9 @@ class TestLessonsApi(LessonsApiCase):
         status, data, _ = panel_client.call("POST", "/api/memory/M-1/edit", body={"cue": "x"})
         self.assertEqual(status, 400)
 
-    def test_a_write_without_the_header_is_refused(self):
+    def test_a_write_without_the_token_is_refused(self):
         before = self.memory_path.read_bytes()
-        base = panel_client.session_headers()
-        base["Content-Type"] = "application/json"
+        base = dict(panel_client.page_headers(), **{"Content-Type": "application/json"})
         for path in ("/api/lessons/DEMO-9.1/accept", "/api/memory/M-1/retire"):
             status, _, _ = panel_client.call("POST", path, body={}, base=base)
             self.assertEqual(status, 403, path)

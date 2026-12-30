@@ -100,7 +100,7 @@ class TestCoreRoutes(panel_client.StudioTestCase):
     def test_put_passes_the_same_write_guard_as_post(self):
         # rule: R-STUDIO-JSON-ONLY
         headers = panel_client.write_headers()
-        del headers["X-PPL"]
+        headers["Content-Type"] = "text/plain"
         status, payload, _ = panel_client.call("PUT", "/api/jobs/x", body={}, base=headers)
         self.assertEqual(status, 403)
         self.assertEqual(payload["error_code"], "BOUNDARY_VIOLATION")

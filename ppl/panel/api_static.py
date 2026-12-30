@@ -14,6 +14,7 @@ MANIFEST = {
     "index.html": "text/html; charset=utf-8",
     "app.js": JS,
     "api.js": JS,
+    "enter.js": JS,
     "theme.css": "text/css; charset=utf-8",
     "ui/controls.js": JS,
     "ui/step.js": JS,

@@ -48,8 +48,7 @@ def _compile(entry):
 
 _ALLOWED = tuple(_compile(entry) for entry in ALLOWLIST)
 
-# The trail's own list. The secret-scan gate is a harness command, so ppl holds
-# no patterns of its own to reuse.
+# The key formats a trail may not hold, and the ones ppl secret-scan looks for.
 TOKEN_PATTERNS = (
     r"gh[pousr]_[A-Za-z0-9]{36}",
     r"github_pat_[A-Za-z0-9_]{22,}",

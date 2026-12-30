@@ -108,7 +108,7 @@ def save_routing(params, body, query):
             raise PplError("SCHEMA_INVALID", "text must be the TOML of routing.toml")
     elif isinstance(body.get("config"), dict):
         try:
-            text = tomlout.dumps(body["config"])
+            text = tomlout.edited(files.read("routing")["text"], body["config"])
         except (TypeError, ValueError) as exc:
             raise PplError("SCHEMA_INVALID", "config cannot be written as TOML: %s" % exc)
     else:

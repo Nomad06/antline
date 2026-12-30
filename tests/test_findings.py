@@ -23,10 +23,12 @@ COUNTER = itertools.count(1200)
 
 
 def make_repo():
+    """A repository whose base commit holds a.txt and the files the foreign findings name."""
     repo = tmphome.mkdtemp(prefix="pplrepo-")
     subprocess.run(["git", "init", "-q", "-b", "master", repo], check=True)
-    Path(repo, "a.txt").write_text("one\n", encoding="utf-8")
-    subprocess.run(["git", "-C", repo, "add", "a.txt"], check=True)
+    for name in ("a.txt", "Bar.java", "Untouched.java"):
+        Path(repo, name).write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "-C", repo, "add", "."], check=True)
     subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t",
                     "commit", "-q", "-m", "base"], check=True)
     return repo
@@ -38,6 +40,7 @@ def head_sha(repo):
 
 
 def commit(repo, name, text):
+    Path(repo, name).parent.mkdir(parents=True, exist_ok=True)
     Path(repo, name).write_text(text, encoding="utf-8")
     subprocess.run(["git", "-C", repo, "add", name], check=True)
     subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t",
@@ -145,6 +148,45 @@ class TestTrackIsDerivedNotAccepted(unittest.TestCase):
         record = findings.add(self.task, "blocking", "e", head, "Untouched.java",
                               owner="team-x")
         self.assertEqual(record["track"], findings.TRACK_FOREIGN)
+
+    def test_every_spelling_of_a_changed_path_is_own_diff(self):
+        head = commit(self.repo, "src/a.py", "one")
+        for spelling in ("src/a.py", "./src/a.py", "src//a.py", "src/./a.py", "src/a.py/"):
+            with self.subTest(spelling=spelling):
+                record = findings.add(self.task, "blocking", "e", head, spelling, owner="team-x")
+                self.assertEqual((record["track"], record["affected_path"]),
+                                 (findings.TRACK_OWN_DIFF, "src/a.py"))
+
+    def test_a_file_the_change_deletes_is_own_diff(self):
+        subprocess.run(["git", "-C", self.repo, "rm", "-q", "Bar.java"], check=True)
+        head = commit(self.repo, "Foo.java", "one")
+        record = findings.add(self.task, "blocking", "its callers are left", head, "Bar.java")
+        self.assertEqual(record["track"], findings.TRACK_OWN_DIFF)
+
+    def test_a_changed_file_whose_name_is_not_utf8_is_own_diff(self):
+        blob = subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD:a.txt"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", self.repo, "update-index", "--add", "-z", "--index-info"],
+                       input=b"100644 %s\tcaf\xe9.py\0" % blob.encode(), check=True)
+        head = commit(self.repo, "Foo.java", "one")
+        record = findings.add(self.task, "blocking", "e", head, os.fsdecode(b"caf\xe9.py"),
+                              owner="team-x")
+        self.assertEqual(record["track"], findings.TRACK_OWN_DIFF)
+
+    def test_a_path_that_names_no_file_of_the_candidate_is_refused(self):
+        # rule: R-FINDINGS-TRACK-DERIVED
+        # each of these used to be foreign, so a blocking defect of the change itself went to
+        # an owner and the done gate passed
+        head = commit(self.repo, "src/a.py", "one")
+        for path in ("src/a.py:12", "src/a.py#L12", "src/a.py (line 12)", "SRC/A.py", "a.py",
+                     "src", "src/", ".", "./", "src/*", "*", ":(top)src/a.py", ":/src/a.py",
+                     "src/gone.py"):
+            with self.subTest(path=path):
+                with self.assertRaises(PplError) as ctx:
+                    findings.add(self.task, "blocking", "e", head, path, owner="team-x")
+                self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
+                self.assertIn("names no file", ctx.exception.message)
+        self.assertEqual(findings.list_all(self.task), [])
 
 
 class TestFindingsSetStatus(unittest.TestCase):
@@ -281,25 +323,49 @@ class TestOpenBlockingOnOwnDiff(unittest.TestCase):
         self.task = init_task_with_baseline(self.repo)
         self.head = commit(self.repo, "Foo.java", "one")
 
+    def gating(self):
+        return findings.open_blocking_on_own_diff(self.task, head_sha(self.repo))
+
     def test_a_foreign_finding_is_not_in_the_blocking_set(self):
         findings.add(self.task, "blocking", "e", self.head, "Untouched.java",
                     owner="team-x")
-        self.assertEqual(findings.open_blocking_on_own_diff(self.task), [])
+        self.assertEqual(self.gating(), [])
 
     def test_a_non_blocking_own_diff_finding_is_not_in_the_blocking_set(self):
         findings.add(self.task, "minor", "e", self.head, "Foo.java")
-        self.assertEqual(findings.open_blocking_on_own_diff(self.task), [])
+        self.assertEqual(self.gating(), [])
 
     def test_an_own_diff_blocking_finding_is_in_the_set(self):
         record = findings.add(self.task, "blocking", "e", self.head, "Foo.java")
-        found = findings.open_blocking_on_own_diff(self.task)
+        found = self.gating()
         self.assertEqual([f["finding_id"] for f in found], [record["finding_id"]])
 
     def test_a_properly_fixed_own_diff_blocking_finding_is_not_in_the_set(self):
         record = findings.add(self.task, "blocking", "e", self.head, "Foo.java")
         commit(self.repo, "Foo.java", "two")  # a real fix, touches the file
         findings.set_status(self.task, record["finding_id"], "fixed", fix_link="x")
-        self.assertEqual(findings.open_blocking_on_own_diff(self.task), [])
+        self.assertEqual(self.gating(), [])
+
+    def test_a_fix_the_head_no_longer_holds_blocks_again(self):
+        # rule: R-FINDINGS-FIXED-REQUIRES-PROOF
+        record = findings.add(self.task, "blocking", "e", self.head, "Foo.java")
+        git = ["git", "-C", self.repo, "-c", "user.email=t@t", "-c", "user.name=t"]
+        for undo in (["reset", "-q", "--hard", self.head], ["revert", "--no-edit", "HEAD"]):
+            commit(self.repo, "Foo.java", "two")
+            findings.set_status(self.task, record["finding_id"], "fixed", fix_link="x")
+            self.assertEqual(self.gating(), [])
+            subprocess.run(git + undo, check=True, capture_output=True)
+            with self.subTest(undo=undo[0]):
+                self.assertEqual([f["finding_id"] for f in self.gating()],
+                                 [record["finding_id"]])
+
+    def test_a_fix_that_was_rebased_still_counts(self):
+        record = findings.add(self.task, "blocking", "e", self.head, "Foo.java")
+        commit(self.repo, "Foo.java", "two")
+        findings.set_status(self.task, record["finding_id"], "fixed", fix_link="x")
+        subprocess.run(["git", "-C", self.repo, "-c", "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-q", "--amend", "-m", "the same fix"], check=True)
+        self.assertEqual(self.gating(), [])
 
     def test_an_unrelated_commit_does_not_clear_a_blocking_finding(self):
         # rule: R-DONE-OPEN-FINDING
@@ -308,7 +374,7 @@ class TestOpenBlockingOnOwnDiff(unittest.TestCase):
         # through the done gate.
         record = findings.add(self.task, "blocking", "e", self.head, "Foo.java")
         commit(self.repo, "README.md", "unrelated change")
-        found = findings.open_blocking_on_own_diff(self.task)
+        found = self.gating()
         self.assertEqual([f["finding_id"] for f in found], [record["finding_id"]])
 
     def test_a_wrong_shaped_finding_file_fails_closed_rather_than_opening_the_gate(self):
@@ -325,7 +391,7 @@ class TestOpenBlockingOnOwnDiff(unittest.TestCase):
                 / ("%s.json" % record["finding_id"]))
         store.write_json(path, [])
         with self.assertRaises(PplError) as ctx:
-            findings.open_blocking_on_own_diff(self.task)
+            self.gating()
         self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
 
     def test_a_malformed_finding_file_fails_closed_not_with_a_raw_crash(self):
@@ -338,7 +404,7 @@ class TestOpenBlockingOnOwnDiff(unittest.TestCase):
                 / ("%s.json" % record["finding_id"]))
         path.write_text("{not json", encoding="utf-8")
         with self.assertRaises(PplError) as ctx:
-            findings.open_blocking_on_own_diff(self.task)
+            self.gating()
         self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
 
 

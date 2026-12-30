@@ -18,8 +18,9 @@ active = ""
 # change applies to the next run. 0 is no cap. With a cap, ppl stage enter and
 # ppl transition stop once the manual usd_used plus the priced usage reaches it,
 # and a recorded model with no price below stops them too, since the cap cannot
-# be computed. ppl park stays available. usd_max is the only key here: ppl init
-# refuses any other, so a misspelt cap cannot leave a run uncapped.
+# be computed. ppl park stays available. usd_max_per_day caps every run on this
+# machine together, per local day. These are the only keys here: ppl init refuses
+# any other, so a misspelt cap cannot leave a run uncapped.
 [budgets]
 usd_max = 0
 

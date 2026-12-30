@@ -228,6 +228,15 @@ class TestStart(LaneCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("risk", lanes.entry(TASK))
 
+    def test_the_registry_entry_records_the_projects_default_branch(self):
+        # rule: R-PUSH-DEFAULT-BRANCH
+        # the hook has nothing else to tell the default branch by in a lane with no OS sandbox
+        # facts, and with the entry holding another one it would let a push onto this one through
+        code, _, err = call("lane", LINK, "--harness", HARNESS, "--no-exec")
+        self.assertEqual(code, 0, err)
+        entry = lanes.entry(TASK)
+        self.assertEqual(entry["default_branch"], harness.load(HARNESS)["repo"]["default_branch"])
+
     def test_a_risk_that_is_not_a_tier_is_refused_by_the_parser(self):
         code, _, err = call("lane", LINK, "--harness", HARNESS, "--risk", "tiny", "--no-exec")
         self.assertEqual(code, 2)
@@ -481,6 +490,7 @@ class TestStart(LaneCase):
         self.assertEqual(os.path.realpath(claude["cwd"]), os.path.realpath(entry["start_dir"]))
         self.assertEqual(claude["argv"], self.launch_line(entry)[1:])
         self.assertEqual(entry["pid"], claude["pid"])
+        self.assertTrue(entry["pid_started"])
 
     def test_a_relative_ppl_home_is_made_absolute_once(self):
         # ledger 122: claude starts in the start directory, so a relative PPL_HOME gave a
@@ -951,7 +961,9 @@ class TestResume(LaneCase):
         after = lanes.read()
         self.assertEqual(len(after), 1)
         self.assertEqual(after[0]["pid"], claude["pid"])
-        self.assertEqual(dict(after[0], pid=None), dict(before, pid=None))
+        self.assertTrue(after[0]["pid_started"])
+        no_process = {"pid": None, "pid_started": None}
+        self.assertEqual(dict(after[0], **no_process), dict(before, **no_process))
 
     def test_resume_keeps_the_recorded_risk(self):
         lane_launch.start(LINK, harness_name=HARNESS, risk="low", exec_=False)

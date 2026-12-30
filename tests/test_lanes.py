@@ -86,8 +86,13 @@ class TestRegistry(unittest.TestCase):
 
     def test_set_pid_records_the_process(self):
         claim("A-1")
-        lanes.set_pid("A-1", 4242)
-        self.assertEqual(lanes.entry("A-1")["pid"], 4242)
+        lanes.set_pid("A-1", 4242, started="then")
+        entry = lanes.entry("A-1")
+        self.assertEqual((entry["pid"], entry["pid_started"]), (4242, "then"))
+        # a start time of an earlier process is never left beside another pid
+        lanes.set_pid("A-1", 4343)
+        entry = lanes.entry("A-1")
+        self.assertEqual((entry["pid"], entry["pid_started"]), (4343, None))
 
     def assert_invalid(self):
         with self.assertRaises(PplError) as caught:

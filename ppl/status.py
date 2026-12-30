@@ -25,6 +25,9 @@ def _os_sandbox_line(task_id, state):
 
 
 def _short(count):
+    if not usage.is_count(count):
+        # an int past what a float holds
+        return "?"
     # a logged count can be a float, and 412.0 tokens reads as 412
     count = int(round(count))
     if count < 1000:
@@ -97,6 +100,14 @@ def usd_text(task_id):
     return text
 
 
+def _known(text, task_id, name=""):
+    """text(task_id), or why the run's usage cannot be read: the rest of the card still shows."""
+    try:
+        return text(task_id)
+    except PplError as exc:
+        return "%sunknown, %s" % (name, exc.message)
+
+
 def card(task_id):
     state = run.load(task_id)
     from . import verdict
@@ -113,7 +124,7 @@ def card(task_id):
         needs = "yes - %s" % command["reason"]
     elif command and command["command"] in control.HALTING:
         paused = "  PAUSED by operator"
-        needs = "yes - run is %sd from the panel" % command["command"]
+        needs = "yes - run is %s from the panel" % control.HALTING[command["command"]]
     # E3, cycle 2 wave E: this used to read state["status"] == "blocked"
     # only. `ppl park` demotes status to "blocked" solely from "in_progress"
     # (wave B's W3 fix, kept deliberately narrow so a run parked before or
@@ -146,7 +157,7 @@ def card(task_id):
         os_sandbox=_os_sandbox_line(task_id, state),
         d_used=budgets["dispatch_used"], d_hard=budgets["dispatch_hard"],
         r_used=budgets["retry_used"], r_max=budgets["retry_max"],
-        usd=usd_text(task_id), tokens=tokens_line(task_id),
+        usd=_known(usd_text, task_id, "usd "), tokens=_known(tokens_line, task_id),
         mr=(state.get("mr") or {}).get("url") or "not opened",
         needs=needs, next_action=state.get("next_safe_action") or "unknown",
     )

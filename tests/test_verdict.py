@@ -296,7 +296,7 @@ class TestVerdict(unittest.TestCase):
         state["base_sha"] = head_sha(repo)
         run.save(state)
         head = commit(repo, "Foo.java", "one")
-        findings.add(self.task, "blocking", "pre-existing bug", head, "Untouched.java",
+        findings.add(self.task, "blocking", "pre-existing bug", head, "a.txt",
                      owner="team-legacy")
         self._pass_the_rest_of_the_gate(head)
         reasons = verdict.done_blockers(self.task, head, ["Foo.java"])
@@ -311,6 +311,18 @@ class TestVerdict(unittest.TestCase):
         self._pass_the_rest_of_the_gate(fix_head)
         reasons = verdict.done_blockers(self.task, fix_head, ["Foo.java"])
         self.assertEqual(reasons, [])
+
+    def test_done_blocked_again_once_the_fix_is_gone(self):
+        # rule: R-DONE-OPEN-FINDING, R-FINDINGS-FIXED-REQUIRES-PROOF
+        head, record = self._own_diff_finding("blocking")
+        commit(self.repo, "Foo.java", "two")
+        findings.set_status(self.task, record["finding_id"], "fixed", fix_link="x")
+        subprocess.run(["git", "-C", self.repo, "reset", "-q", "--hard", head], check=True)
+        self._pass_the_rest_of_the_gate(head)
+        reasons = verdict.done_blockers(self.task, head, ["Foo.java"])
+        self.assertEqual(len(reasons), 2, reasons)
+        self.assertIn("unresolved blocking finding: %s" % record["finding_id"], reasons[0])
+        self.assertIn("the fix is gone", reasons[1])
 
     def test_done_still_blocked_after_an_unrelated_commit(self):
         # rule: R-DONE-OPEN-FINDING - round 1 review C1: dropping the
@@ -420,6 +432,84 @@ class TestDonePatterns(unittest.TestCase):
         # no path is exempt, so the test outside boundary.write counts against it
         self.assertIn("changed path tests/unit/test_cart.py is outside the write boundary",
                       reasons)
+
+
+class TestTheGateReadsTheRealDiff(unittest.TestCase):
+    """current_blockers, the path `ppl transition done` takes, on a real repository whose only
+    fault is a change outside the boundary that a careless diff would not show."""
+
+    def setUp(self):
+        self.task = "DEMO-%d" % next(COUNTER)
+        self.repo = make_repo()
+        run.init(self.task, "u", self.repo)
+        self.write("infra/prod.tf", "".join("line %d\n" % n for n in range(40)))
+        state = run.load(self.task)
+        state["acceptance"] = ["AC-1"]
+        state["spec_revision"] = "sha256:spec"
+        state["brief_challenge"] = {"spec_revision": "sha256:spec", "verdict": "ACCEPTED",
+                                    "at": "2026-01-01T00:00:00+00:00"}
+        state["base_sha"] = self.commit("base work")
+        run.save(state)
+        store.write_json(paths.run_dir(self.task) / "boundary.json",
+                         {"write": ["src/**"], "forbid": ["infra/**"]})
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                       check=True, capture_output=True)
+
+    def write(self, name, text):
+        path = Path(self.repo, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "--all")
+        self.git("commit", "-q", "-m", message)
+        return head_sha(self.repo)
+
+    def blockers(self):
+        """current_blockers once everything but the diff holds for the head."""
+        head = self.commit("work")
+        verdict.record(self.task, good_verdict(self.task, head), head)
+        for check, result in (("focused-tests", "pass"), ("secret-scan", "pass"),
+                              ("simplification", "skip")):
+            evidence.add(self.task, check, result, head, "/tmp/l", rc_zero(), PRODUCER)
+        return verdict.current_blockers(self.task)
+
+    def test_a_change_inside_the_boundary_passes(self):
+        self.write("src/ok.py", "x\n")
+        self.assertEqual(self.blockers(), [])
+
+    def test_a_forbidden_file_moved_into_the_boundary_blocks(self):
+        # rule: R-DONE-DIFF-BOUNDARY
+        Path(self.repo, "src").mkdir()
+        self.git("mv", "infra/prod.tf", "src/prod.tf")
+        reasons = self.blockers()
+        self.assertEqual(reasons, ["changed path infra/prod.tf is in the forbidden-path list"])
+
+    def test_a_forbidden_file_with_a_name_git_quotes_blocks(self):
+        # rule: R-DONE-DIFF-BOUNDARY
+        # as git prints it, "infra/a\"b.tf" starts with a quote and matches neither glob
+        store.write_json(paths.run_dir(self.task) / "boundary.json",
+                         {"write": ["*/**"], "forbid": ["infra/**"]})
+        self.write("infra/a\"b.tf", "x\n")
+        self.write("infra/line\nbreak.tf", "x\n")
+        reasons = self.blockers()
+        self.assertEqual(len(reasons), 2, reasons)
+        self.assertTrue(all("forbidden-path list" in reason for reason in reasons), reasons)
+
+    def test_a_run_recorded_at_a_name_that_moves_is_refused(self):
+        # rule: R-DONE-DIFF-BOUNDARY
+        # a run recorded before `ppl baseline record` refused names still holds one
+        for name in ("HEAD", "@", "master"):
+            with self.subTest(name=name):
+                state = run.load(self.task)
+                state["base_sha"] = name
+                run.save(state)
+                self.write("infra/%s.tf" % name.strip("@"), "x\n")
+                with self.assertRaises(PplError) as ctx:
+                    self.blockers()
+                self.assertEqual(ctx.exception.code, "SCHEMA_INVALID")
 
 
 class TestSpecRevisionStaleness(unittest.TestCase):

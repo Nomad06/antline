@@ -34,6 +34,14 @@ def check_answers(answers):
     return {str(key): value for key, value in answers.items()}
 
 
+def check_routing_hash(answers, routing_hash):
+    """A model sent for a tier comes with the sha256 of the routing.toml the page loaded."""
+    if (any(key.startswith(setup.TIER_PREFIX) for key in answers)
+            and not (isinstance(routing_hash, str) and routing_hash)):
+        raise PplError("SCHEMA_INVALID", "a model for a tier must come with the hash of the "
+                       "routing.toml the page loaded")
+
+
 def _next(steps):
     for name in setup.STEPS:
         if name not in steps["done"] and name not in steps["skipped"]:
@@ -56,10 +64,12 @@ def state():
             "code_root": code_root}
 
 
-def run_step(step, answers, emit):
+def run_step(step, answers, emit, routing_hash=None):
     check_step(step)
-    return setup.run(steps=[step], answers=check_answers(answers), non_interactive=True,
-                     emit=emit, probe=PROBE, forge_check=FORGE_CHECK)
+    answers = check_answers(answers)
+    check_routing_hash(answers, routing_hash)
+    return setup.run(steps=[step], answers=answers, non_interactive=True, emit=emit,
+                     probe=PROBE, forge_check=FORGE_CHECK, routing_hash=routing_hash)
 
 
 def skip_step(step):

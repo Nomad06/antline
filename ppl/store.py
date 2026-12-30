@@ -26,8 +26,10 @@ def deadline_in(seconds):
 
 # The most the guard hook and escape read of one run file. runs/ is sandbox-writable, and a
 # sparse file of any size a role leaves there would take the hook past its timeout to read,
-# and a hook that times out denies nothing. A CLI read and the log readers keep no cap.
+# and a hook that times out denies nothing. A CLI read keeps no cap.
 HOOK_READ_LIMIT = 1024 * 1024
+# The most any reader takes of one run's log, for the same reason: far past what a run logs.
+LOG_READ_LIMIT = 16 * 1024 * 1024
 
 
 def _over_limit(path, size, limit):
@@ -187,22 +189,24 @@ def read_log_at(directory):
     run's history whether it still lives under `runs/<task_id>` or has been
     moved to `runs/_archive/...` by `ppl destroy --scope local` - the log
     file itself is untouched by that move, only its parent directory's name
-    changes.
+    changes. A line that is no JSON is skipped. A log that is no regular file,
+    is over LOG_READ_LIMIT or is not UTF-8 is SCHEMA_INVALID.
     """
     path = Path(directory) / "log.jsonl"
-    events = []
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except (ValueError, RecursionError):
-                    continue
+        text = read_regular_text(path, LOG_READ_LIMIT)
     except FileNotFoundError:
-        pass
+        return []
+    except UnicodeDecodeError as exc:
+        raise PplError("SCHEMA_INVALID", "%s is not UTF-8: %s" % (path, exc))
+    events = []
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
     return events
 
 

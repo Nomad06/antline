@@ -1,11 +1,24 @@
 #!/bin/sh
-# Resolve the checkout from this script's own location, so `ppl` works from
-# any directory once bin/ is on PATH. The imported package finds its own
-# assets, PPL_HOME is the data root (default ~/.ppl).
-checkout="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve the checkout from this script's own location, through any link to it, so
+# `ppl` works from any directory once it is on PATH. The imported package finds its
+# own assets, PPL_HOME is the data root (default ~/.ppl).
+self="$0"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+checkout="$(cd "$(dirname "$self")/.." && pwd)"
 # ppl needs Python 3.11 (tomllib), and an older python3 used to answer with a
 # traceback. The check is kept to syntax any python3 parses.
 python3 -c 'import sys
 v = sys.version_info
 sys.exit(0 if v >= (3, 11) else "ppl needs Python 3.11 or newer, but python3 on PATH is %d.%d.%d." % tuple(v[:3]))' || exit 2
-exec env PYTHONPATH="$checkout${PYTHONPATH:+:$PYTHONPATH}" python3 -m ppl "$@"
+# -c and -m look for modules in the working directory first, and a session runs ppl
+# from a worktree. PYTHONSAFEPATH would stop that for every program ppl starts as well.
+exec env PYTHONPATH="$checkout${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'import sys
+sys.path[:] = [entry for entry in sys.path if entry]
+from ppl.cli import main
+sys.exit(main())' "$@"

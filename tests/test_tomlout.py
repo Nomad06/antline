@@ -1,8 +1,10 @@
+import datetime
 import tomllib
 import unittest
 from pathlib import Path
 
 from ppl import tomlout
+from ppl.errors import PplError
 
 SOURCE = Path(__file__).resolve().parents[1] / "ppl" / "_assets"
 
@@ -68,6 +70,69 @@ class TestRoundTrip(unittest.TestCase):
     def test_an_unsupported_value_is_a_type_error(self):
         with self.assertRaises(TypeError):
             tomlout.dumps({"x": object()})
+
+    def test_half_a_surrogate_pair_is_refused(self):
+        # TOML has no such character: written as an escape it makes the file unreadable
+        for doc in ({"x": "a\ud800"}, {"\udc80": 1}, {"t": {"x": ["\udfff"]}}):
+            with self.subTest(doc=ascii(doc)), self.assertRaises(PplError) as caught:
+                tomlout.dumps(doc)
+            self.assertEqual(caught.exception.code, "SCHEMA_INVALID")
+
+
+class TestEdited(unittest.TestCase):
+    """edited() changes a file its owner wrote by its own lines."""
+
+    def edited(self, text, doc):
+        out = tomlout.edited(text, doc)
+        self.assertEqual(tomllib.loads(out), doc, out)
+        return out
+
+    def test_the_comments_and_the_order_stay(self):
+        text = ('# top\n\n[b]  # the b table\n# about x\nx = 1  # why x\n\n'
+                '"q = #" = "a # b"  # odd\nlist = [  # several\n  "one",  # first\n  "two",\n]  # end\n'
+                'y = 2\n\n# about a\n[a]\nz = 0.5\n')
+        doc = {"b": {"x": 3, "q = #": "c", "list": [], "new": True}, "a": {"z": 0.5},
+               "c": {"k": "v"}}
+        self.assertEqual(self.edited(text, doc),
+                         '# top\n\n[b]  # the b table\n# about x\nx = 3  # why x\n\n'
+                         '"q = #" = "c"  # odd\nlist = []  # end\nnew = true\n\n'
+                         '# about a\n[a]\nz = 0.5\n\n[c]\nk = "v"\n')
+
+    def test_a_value_dumps_cannot_write_stays_where_it_is(self):
+        day = datetime.date(2026, 1, 2)
+        self.assertEqual(self.edited("[a]\nd = 2026-01-02\nx = 1\n", {"a": {"d": day, "x": 2}}),
+                         "[a]\nd = 2026-01-02\nx = 2\n")
+
+    def test_true_is_told_from_one(self):
+        self.assertEqual(tomlout.edited("[a]\nx = 1\n", {"a": {"x": True}}), "[a]\nx = true\n")
+
+    def test_a_table_in_a_table_changes_by_its_own_lines_too(self):
+        text = ('# roles\n[r.one]\ntier = "good"  # strong\nparams = { effort = "high" }\n'
+                '# lighter\nby_risk = { low = "x" }\n\n[r.two]\ntier = "average"\n\n'
+                '[s]\nin = { a = 1 }  # inline\n[s.sub.deep]\nk = 1  # deep\n')
+        doc = {"r": {"one": {"tier": "good", "params": {"effort": "low"}},
+                     "two": {"tier": "heavy"}, "three": {"tier": "good", "more": {"x": 1}}},
+               "s": {"in": {"a": 2}, "new": {"b": 1}, "sub": {"deep": {"k": 2}}}}
+        self.assertEqual(self.edited(text, doc),
+                         '# roles\n[r.one]\ntier = "good"  # strong\nparams = {effort = "low"}\n'
+                         '# lighter\n\n[r.two]\ntier = "heavy"\n\n'
+                         '[s]\nin = {a = 2}  # inline\nnew = {b = 1}\n[s.sub.deep]\nk = 2  # deep\n\n'
+                         '[r.three]\ntier = "good"\n\n[r.three.more]\nx = 1\n')
+
+    def test_a_file_of_comments_alone_keeps_them(self):
+        self.assertEqual(self.edited("# mine\n", {"a": {"x": 1}}), "# mine\n\n[a]\nx = 1\n")
+
+    def test_a_change_the_lines_cannot_take_writes_the_whole_document(self):
+        for text, doc in (("a = {x = 1}\n", {"a": {"x": 2}}),
+                          ("a.x = 1\n", {"a": {"x": 2}}),
+                          ("[a.b]\nx = 1\n", {"a": {"b": {"x": 1}, "y": 2}}),
+                          ("[a]\nx = 1\n[a.b]\ny = 1\n", {"a": {"x": 1}}),
+                          ("[[a]]\nx = 1\n", {"a": [{"x": 2}]}),
+                          ("[a]\nx = 1\n[b]\ny = 1\n", {"a": {"x": 1}}),
+                          ("x = 1\n", {"x": 2}),
+                          ("", {"a": {"x": 1}})):
+            with self.subTest(text=text):
+                self.assertEqual(self.edited(text, doc), tomlout.dumps(doc))
 
 
 if __name__ == "__main__":

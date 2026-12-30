@@ -433,6 +433,43 @@ class TestPythonRun(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_denied("BOUNDARY_VIOLATION", command)
 
+    def test_a_background_ampersand_does_not_hide_the_command_after_it(self):
+        # rule: R-TEST-WORKER-BASH-READS
+        for command in ("echo x & cat src/shop/cart.py", "echo x &cat src/shop/cart.py",
+                        "ls& cat src/shop/cart.py", "echo x &! cat src/shop/cart.py",
+                        "echo x > /tmp/l 2>&1 & cp src/shop/cart.py /tmp/cart.txt",
+                        "export X=a&cat<src/shop/cart.py", "X=a&cat<src/shop/cart.py make test",
+                        "git commit -m x & cat src/shop/cart.py", "echo it is & cat 'src/shop"):
+            with self.subTest(command=command):
+                self.assert_denied("BOUNDARY_VIOLATION", command)
+
+    def test_the_shell_may_not_rewrite_a_word_of_echo_ls_or_commit(self):
+        # rule: R-TEST-WORKER-BASH-READS
+        # zsh runs the command inside =( ) and inside a glob's (e:...:) qualifier, a glob
+        # after -m hands git commit product paths, and echo prints what a variable holds
+        copy = "cp src/shop/cart.py /tmp/cart.txt"
+        for command in ("echo =(%s)" % copy, "echo *(e:'%s':)" % copy, "echo src/shop/*",
+                        "echo $X", 'echo "${X}"', "echo {a,b}", "ls =(%s)" % copy,
+                        "ls tests/*(e:'%s':)" % copy, "ls $X", "git commit -m =(%s)" % copy,
+                        "git commit -m *(e:'%s':)" % copy, "git commit -m s*"):
+            with self.subTest(command=command):
+                self.assert_denied("BOUNDARY_VIOLATION", command, "shell expansion")
+
+    def test_commit_takes_only_what_the_role_staged(self):
+        # rule: R-TEST-WORKER-BASH-READS
+        for command in ("git commit -a -m x", "git commit -m x -a"):
+            with self.subTest(command=command):
+                self.assert_denied("BOUNDARY_VIOLATION", command)
+
+    def test_echo_ls_and_commit_keep_their_ordinary_words(self):
+        for command in ("make test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc", 'echo "rc=$?"',
+                        "echo done; ls", "echo 'a & b' \\& c", "ls -la src", "ls tests/*.py",
+                        "ls ~/.ppl", "git commit -q -m 'cart: add tests (2), a & b'",
+                        'git commit --no-verify -m "cart tests"', "make test 2>&1 | tail -n 20"):
+            with self.subTest(command=command):
+                self.assertIsNone(decide(payload("ppl-test-worker", "Bash",
+                                                 {"command": command})))
+
     def test_a_quoted_pattern_stays_allowed(self):
         # The guard's own quote mask tells a quoted brace, group or glob from an
         # unquoted one, so those stay literal patterns. A $ is refused even

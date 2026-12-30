@@ -11,11 +11,12 @@ Code subagent is invoked by the orchestrator, not by this process.
 import copy
 import hashlib
 import json
+import os
 import re
 import tomllib
 from pathlib import Path
 
-from . import boundary, escape, forges, memory, os_sandbox, paths, trackers
+from . import boundary, escape, forges, memory, os_sandbox, paths, store, trackers
 from .errors import PplError
 
 REQUIRED_ROLES = ("ppl-briefer", "ppl-brief-challenger", "ppl-code-worker",
@@ -370,8 +371,10 @@ def apply_preset(name):
     """`ppl routing preset`: the preset document written to the machine's routing.toml, never
     a lane's frozen copy (D15)."""
     from . import tomlout
-    config = preset_document(name)
-    paths.machine_routing_file().write_text(tomlout.dumps(config), encoding="utf-8")
+    config, path = preset_document(name), paths.machine_routing_file()
+    # through a link, which may keep the owner's file in another directory
+    store.write_text(os.path.realpath(path),
+                     tomlout.edited(path.read_text(encoding="utf-8"), config))
     return config
 
 

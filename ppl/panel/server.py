@@ -1,6 +1,10 @@
+import base64
+import hashlib
 import json
 import os
+import re
 import signal
+import stat
 import sys
 import threading
 import traceback
@@ -9,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import config, control, findings, lessons, paths, run, stall, status, store
+from .. import config, control, findings, lanes, lessons, paths, run, stall, status, store
 from ..errors import PplError
 from . import api_static, routes, session
 from .router import Raw
@@ -20,6 +24,8 @@ ROUTES = routes.build()
 STATUS_BY_CODE = {"SESSION_REQUIRED": 403, "NOT_FOUND": 404, "BUSY": 409, "CHANGED_ON_DISK": 409}
 # The largest request body the panel reads, in bytes.
 MAX_BODY = 4 * 1024 * 1024
+# The most of a run's log one answer carries, in bytes. The page keeps less than that.
+LOG_CHUNK = 1024 * 1024
 # The last line stall_tick wrote to stderr, so a broken [stall] or [notify] table is said once
 # and not every minute. A clean tick clears it.
 _last_tick_error = None
@@ -75,8 +81,50 @@ def _error_row(task_id, exc):
         "open_findings": None,
         "tokens": "",
         "usd": "",
-        "needs_you": "run state is unreadable: %s" % exc,
+        "needs_you": "run state is unreadable: %s" % (getattr(exc, "message", None) or exc),
     }
+
+
+def _row(task_id, stalls):
+    """One run of the list, under the id of its directory, which run.load holds its state.json
+    to. Its state, control file, findings and log are all the lane's sandbox's to write, so none
+    is waited for or read without a cap, and a finding or a log that cannot be used costs the
+    row those numbers only."""
+    state = run.load(task_id, limit=store.HOOK_READ_LIMIT)
+    command = control.read(task_id, limit=store.HOOK_READ_LIMIT)
+    needs_you = _needs_you(state, command)
+    if not needs_you and task_id in stalls:
+        needs_you = _stall_text(stalls[task_id])
+    row = {
+        "task_id": task_id,
+        "tracker_url": state.get("tracker_url"),
+        "outcome": state.get("last_durable_fact"),
+        "stage": state["stage"],
+        "status": state["status"],
+        "risk": state.get("risk"),
+        "os_sandboxed": state.get("os_sandboxed"),
+        "budgets": state["budgets"],
+        "mr": state.get("mr"),
+        "candidate_sha": state.get("candidate_sha"),
+        "next_safe_action": state.get("next_safe_action"),
+        "control": (command or {}).get("command"),
+        "needs_you": needs_you,
+        # A count only, not the finding bodies themselves - a triage
+        # signal for the fleet-wide row. run_detail below carries the
+        # full list for the one run an operator opens.
+        "open_findings": None,
+        "tokens": "",
+        "usd": "",
+    }
+    # a number JSON does not have would reach the page as text it cannot parse
+    json.dumps(row, allow_nan=False)
+    try:
+        row.update(open_findings=len(findings.list_open(task_id)),
+                   tokens=status.tokens_line(task_id), usd=status.usd_text(task_id))
+    except Exception as exc:
+        row["needs_you"] = needs_you or ("the run's findings or log are unreadable: %s"
+                                         % (getattr(exc, "message", None) or exc))
+    return row
 
 
 def list_runs():
@@ -90,54 +138,16 @@ def list_runs():
         # explicitly instead of relying only on the state.json probe below.
         if not folder.is_dir() or folder.name == "_archive":
             continue
-        state_file = folder / "state.json"
-        if not state_file.is_file():
+        # a lane before its ppl init has no state.json. One that is there and is no
+        # regular file is a broken run, and shows as one
+        if not os.path.lexists(str(folder / "state.json")):
             continue
         try:
-            state = store.read_json(state_file)
-            # state_file.is_file() above already ruled out genuine absence,
-            # for which store.read_json's None default exists. A state.json
-            # holding the literal JSON value null decodes to that same
-            # None, so treating None here as "nothing to see" would make a
-            # broken run vanish instead of showing up as broken - exactly
-            # what _error_row below exists to prevent. Route every non-dict
-            # result (null, a list, a bare string, ...) there instead.
-            if not isinstance(state, dict):
-                raise PplError("SCHEMA_INVALID",
-                               "state.json for %s is not a JSON object" % folder.name)
-            command = control.read(state["task_id"])
-            needs_you = _needs_you(state, command)
-            if not needs_you and state["task_id"] in stalls:
-                needs_you = _stall_text(stalls[state["task_id"]])
-            rows.append({
-                "task_id": state["task_id"],
-                "tracker_url": state.get("tracker_url"),
-                "outcome": state.get("last_durable_fact"),
-                "stage": state["stage"],
-                "status": state["status"],
-                "risk": state.get("risk"),
-                "os_sandboxed": state.get("os_sandboxed"),
-                "budgets": state["budgets"],
-                "mr": state.get("mr"),
-                "candidate_sha": state.get("candidate_sha"),
-                "next_safe_action": state.get("next_safe_action"),
-                "control": (command or {}).get("command"),
-                "needs_you": needs_you,
-                # A count only, not the finding bodies themselves - a triage
-                # signal for the fleet-wide row. run_detail below carries the
-                # full list for the one run an operator opens.
-                "open_findings": len(findings.list_open(state["task_id"])),
-                "tokens": status.tokens_line(state["task_id"]),
-                "usd": status.usd_text(state["task_id"]),
-            })
-        except (OSError, ValueError, KeyError, TypeError, PplError) as exc:
-            # One run's corrupt state.json must not blank the whole panel:
+            rows.append(_row(folder.name, stalls))
+        except Exception as exc:
+            # One run's files must not blank the whole panel, whatever is in them:
             # every healthy run still needs to show up, with this one
-            # flagged rather than silently dropped. Covers invalid JSON
-            # (ValueError), JSON that parsed but is not a dict (TypeError on
-            # subscript, KeyError if it is a dict missing task_id), and a
-            # task_id that fails paths.check_task_id inside control.read
-            # (PplError).
+            # flagged rather than silently dropped.
             rows.append(_error_row(folder.name, exc))
     return rows
 
@@ -155,29 +165,36 @@ def read_log(task_id, offset=0):
     # pay for reading the whole file every time. offset/next_offset are
     # therefore byte positions into the file (opaque to the caller, which
     # just round-trips the next_offset it was handed back), not a line
-    # count: a seek-then-read-to-EOF costs only the new bytes, where
+    # count: a seek-then-read costs only the new bytes, where
     # re-reading the whole file and slicing by line index would still pay
-    # the full cost on every call as the file grows. Chosen over a
-    # capped-read-plus-truncation-flag because the caller here only ever
-    # wants "everything since last time," so there is nothing to cap.
+    # the full cost on every call as the file grows. One answer carries at
+    # most LOG_CHUNK: with more than that to send, it starts at a whole line
+    # near the end, and the page drops its oldest text long before that anyway.
     path = paths.run_dir(task_id) / "log.jsonl"
-    if not path.is_file():
+    try:
+        # without O_NONBLOCK a pipe left in its place would hold the request for good
+        descriptor = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
         return {"lines": [], "next_offset": 0}
-    offset = max(0, offset)
-    with open(path, "rb") as handle:
-        handle.seek(offset)
-        chunk = handle.read()
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return {"lines": [], "next_offset": 0}
+        start = max(0, offset, info.st_size - LOG_CHUNK)
+        handle.seek(start)
+        chunk = handle.read(LOG_CHUNK)
     lines = chunk.decode("utf-8", errors="replace").splitlines()
-    return {"lines": lines, "next_offset": offset + len(chunk)}
+    return {"lines": lines if start <= max(0, offset) else lines[1:],
+            "next_offset": start + len(chunk)}
 
 
 def handle_control(task_id, body):
-    # destroy and stop already fail cleanly on an unknown task_id (they
-    # reach run.load through run.destroy / control's own park() call), but
-    # pause and resume do not: control.set_command writes control.json
-    # unconditionally, which would create an orphan runs/<task_id>/ for a
-    # task that was never initialised. Fail the same way for every command.
-    run.load(task_id)
+    # control.set_command writes control.json unconditionally, which would
+    # create an orphan runs/<task_id>/ for a task that was never initialised.
+    # Only its absence refuses: a run whose state.json cannot be used is one
+    # the operator must still be able to pause and destroy.
+    if not os.path.lexists(str(run.state_path(task_id))):
+        raise PplError("SCHEMA_INVALID", "no run for %s. Run ppl init first." % task_id)
     command = body.get("command")
     scope = body.get("scope")
     why = body.get("why")
@@ -200,16 +217,24 @@ def handle_control(task_id, body):
 
 
 def handle_signal(task_id):
-    state = run.load(task_id)
-    orchestrator = state.get("orchestrator") or {}
-    pid = orchestrator.get("pid")
-    if not pid:
-        raise PplError("SCHEMA_INVALID", "no orchestrator pid recorded for %s" % task_id)
+    """SIGTERM to the claude process of the task's lane. Its pid and start time come from the
+    lane registry, never from the run's own files, which the lane's sandbox can write
+    [R-PANEL-SIGTERM-PID]."""
+    entry = lanes.entry(task_id)
+    if entry is None:
+        raise PplError("SCHEMA_INVALID",
+                       "no lane runs %s, so there is no session to signal" % task_id)
+    pid, started = entry.get("pid"), entry.get("pid_started")
+    if not pid or not started:
+        raise PplError("SCHEMA_INVALID",
+                       "the lane of %s has no session process and start time on record, so "
+                       "close its window by hand. ppl lane resume %s records both."
+                       % (task_id, task_id))
     current = run.process_started_at(pid)
     if not current:
         raise PplError("EXTERNAL_BLOCKED",
                        "process %s is not running, nothing to signal" % pid)
-    if current != orchestrator.get("started_at"):
+    if current != started:
         raise PplError("EXTERNAL_BLOCKED",
                        "process %s start time does not match the recorded one, the pid was "
                        "recycled. Refusing to signal an unrelated process." % pid)
@@ -223,7 +248,11 @@ def handle_signal(task_id):
         # than a dropped connection and a bare traceback.
         raise PplError("EXTERNAL_BLOCKED",
                        "could not signal process %s: %s" % (pid, exc))
-    store.append_log(task_id, {"event": "sigterm", "pid": pid})
+    try:
+        store.append_log(task_id, {"event": "sigterm", "pid": pid})
+    except (OSError, PplError) as exc:
+        # the session is stopped, whatever state the run's own log is in
+        sys.stderr.write("sigterm of %s is not in its log: %s\n" % (task_id, exc))
     return {"signalled": pid}
 
 
@@ -245,6 +274,27 @@ def origin_ok(headers):
     return hostname in _LOOPBACK_HOSTS
 
 
+# The answer to the link ppl serve prints: enter.js moves the token from the address into the
+# page's own storage and goes on to the studio.
+ENTRY = (b'<!doctype html>\n<html lang="en">\n<meta charset="utf-8">\n<title>antline studio</title>\n'
+         b'<link rel="icon" href="data:,">\n<body><script src="/static/enter.js"></script></body>\n'
+         b'</html>\n')
+# What the cookie alone opens: the pages, which hold no data, and the studio's files.
+_PAGES = ("runs", "static")
+_INLINE_RE = re.compile(rb"<(script|style)>(.*?)</\1>", re.S)
+
+
+def _page_policy(page):
+    """The Content-Security-Policy of one page: the studio's own files, its own inline script and
+    style, each named by its hash, and no other page around it [R-STUDIO-PAGE-POLICY]."""
+    own = {b"script": "'self'", b"style": "'self'"}
+    for tag, text in _INLINE_RE.findall(page):
+        own[tag] += " 'sha256-%s'" % base64.b64encode(hashlib.sha256(text).digest()).decode("ascii")
+    return ("default-src 'none'; script-src %s; style-src %s; img-src 'self' data:; "
+            "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            % (own[b"script"], own[b"style"]))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ppl-panel"
 
@@ -256,6 +306,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", _page_policy(body))
+            self.send_header("X-Frame-Options", "DENY")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -271,31 +326,30 @@ class Handler(BaseHTTPRequestHandler):
                          "message": "this studio session is not open in this browser: use the "
                                     "URL `ppl serve` printed, or start it again"})
 
-    def _session_ok(self):
+    def _session_ok(self, parts):
+        """Whether the request may go on: a read of a page or a studio file on the cookie, any
+        other request on the cookie and the token [R-STUDIO-SESSION-TOKEN]."""
         if not session.host_ok(self.headers):
             self._refuse_host()
             return False
-        if not session.has_session(self.headers):
+        page = self.command == "GET" and (not parts or parts[0] in _PAGES)
+        if not (session.has_cookie(self.headers) and (page or session.has_token(self.headers))):
             self._refuse_session()
             return False
         return True
 
     def _write_headers_ok(self):
-        return (self.headers.get("X-PPL") == "1" and origin_ok(self.headers)
-                and session.json_body(self.headers))
+        return origin_ok(self.headers) and session.json_body(self.headers)
 
     def _exchange_token(self, query):
-        """GET /?t=<token>: the token becomes the session cookie and the browser
-        goes to the clean URL, so the token leaves the address bar."""
+        """GET /?t=<token>: the browser gets the cookie, and the entry page keeps the
+        token and goes to the clean URL, so the token leaves the address bar."""
         if not session.host_ok(self.headers):
             return self._refuse_host()
         if not session.matches(parse_qs(query).get("t", [""])[0]):
             return self._refuse_session()
-        self.send_response(302)
-        self.send_header("Set-Cookie", session.cookie_header())
-        self.send_header("Location", "/")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self._send(200, ENTRY, "text/html; charset=utf-8",
+                   {"Set-Cookie": session.cookie_header(), "Cache-Control": "no-store"})
 
     def _parse_path(self):
         """The parsed request path, or None after a 400 for one urlparse refuses."""
@@ -345,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
         if not parts and "t" in parse_qs(parsed.query):
             return self._exchange_token(parsed.query)
-        if not self._session_ok():
+        if not self._session_ok(parts):
             return
         try:
             if not parts:
@@ -377,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         parts = [p for p in parsed.path.split("/") if p]
-        if not self._session_ok():
+        if not self._session_ok(parts):
             return
         if not self._write_headers_ok():
             return self._send(403, {"error_code": "BOUNDARY_VIOLATION",
@@ -402,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = self._parse_path()
         if parsed is None:
             return
-        if not self._session_ok():
+        if not self._session_ok([p for p in parsed.path.split("/") if p]):
             return
         if not self._write_headers_ok():
             return self._send(403, {"error_code": "BOUNDARY_VIOLATION",

@@ -253,7 +253,8 @@ server registered under a prefix the list does not name, or a read tool it leave
 denial the hook never sees, and a denial the hook never sees cannot fire, however correct the
 code behind it reads [R-GUARD-MATCHER]. So `ppl doctor` judges whatever matcher is registered:
 every tool name the cage acts on (`ppl/_assets/hooks/ppl_guard.py:GUARDED_TOOL_NAMES` - the four editing
-tools, the three read tools, Bash, the forge adapters' denied tools, the tracker write tools
+tools, the three read tools, Bash, Monitor and PowerShell, which the guard reads as Bash
+[R-GUARD-SHELL-TOOLS], the forge adapters' denied tools, the tracker write tools
 under every default prefix, the agent tools and WebFetch) must be a full regex match of some
 registered guard entry's matcher, the names left uncovered are reported per settings file as
 `uncovered` under a top-level `matcher` verdict of `ok` or `incomplete`, and `ppl init` refuses
@@ -355,8 +356,11 @@ for each row, exactly what `ppl_guard.py` requires before it fires:
 | bare `git stash` / `git stash pop` / `clear` / a `drop` that names no `stash@{N}` [R-GIT-STASH] | stash stack is shared across worktrees and other sessions. The recipe is `push -m <tag>`, `apply <sha>`, then `drop stash@{N}` at the index the entry is re-found at, so an explicit drop is allowed and a bare one, which takes the top entry, likely another session's, is not | global, no run required |
 | `git push --force` / `--force-with-lease` / `-f` in any short cluster / a `+` refspec (`+main`, `+HEAD:main`) on shared refs [R-GIT-FORCE-PUSH] | irreversible | global, no run required |
 | `git reset --hard` [R-GIT-RESET-HARD] | it discards worker output that has no receipt | global, no run required |
-| the forge adapter's denied tools (GitLab and GitHub): resolving a thread [R-MCP-RESOLVE-THREAD], merging [R-MCP-MERGE-MR], approving or submitting a review [R-MCP-APPROVE-MR], taken as the union of both adapters' defaults plus the run's own server name [R-FORGE-DENIALS-FROM-ADAPTER] | owner rules: only the remark author resolves, the pipeline ends at approval and merge is a human action, the pipeline never approves its own merge request | global, no run required |
+| the forge adapter's denied tools (GitLab and GitHub): resolving a thread [R-MCP-RESOLVE-THREAD], merging [R-MCP-MERGE-MR], approving or submitting a review [R-MCP-APPROVE-MR], taken as the union of both adapters' defaults plus the run's own server name [R-FORGE-DENIALS-FROM-ADAPTER], and the same three under any other server name, as an argument of a wider tool, a raw API or GraphQL call or a `/merge` or `/approve` line in a note | owner rules: only the remark author resolves, the pipeline ends at approval and merge is a human action, the pipeline never approves its own merge request | global, no run required |
 | `gh pr merge`, `gh pr review --approve` and a `gh api graphql` call carrying `resolveReviewThread`, as Bash [R-FORGE-GH-NO-APPROVE-MERGE] | the same three owner rules, through the GitHub CLI | global, no run required, whatever forge the run names |
+| `glab mr merge` or `accept`, `glab mr approve`, `glab mr note resolve`, `--auto-merge`, a `glab api` call that does one of the three, and the `git push` options that arm auto-merge, as Bash [R-FORGE-GLAB-NO-APPROVE-MERGE] | the same three owner rules, through the GitLab CLI | global, no run required, whatever forge the run names |
+| a `git push` that reaches or deletes the default branch, or that does not spell its destination `refs/heads/<branch>` [R-PUSH-DEFAULT-BRANCH] | a push to the default branch is a merge nobody reviewed, and `push.default`, `remote.origin.push` or a symbolic ref can send a short name there | lane session |
+| an MCP call that can change a branch on the forge: a file commit, an applied suggestion, a server-side rebase, a deleted or unprotected branch, a raw write [R-LANE-FORGE-BRANCH-WRITE] | such a change is no commit of the run, so no gate, verifier or write boundary sees it | lane session |
 | a write under the data root's `runs/` through Edit/Write/MultiEdit/NotebookEdit [R-RUNS-WRITE-PROTECTION], or through a Bash write-shaped construct whose resolved target lands under the runs directory - absolute, `~`, after a `cd`, `pushd` or `popd`, through a `(` subshell or `{` group, behind `env -C` or a wrapper verb (`command`, `builtin`, `exec`, `nohup`, `nice`, `time`, each read by its basename when spelled by a path), with the redirect glued or spaced, relative to the session cwd or through a symlinked alias - or a removal (`rm`, an `rm`-source `mv`/`git mv`, `git rm`, `rsync --delete`) that holds it (`rm -rf ~/.ppl`), or a copy into a directory that places a source's own name on it (`cp -r x/runs ~/.ppl`; a copy into `~` under another name writes beside runs/), or that names the runs directory literally [R-RUNS-BASH-WRITE] | state integrity. Sole carve-out: `control.json`, the panel's inbox (section 9.2), and in the Bash check for the unroled operator session only - a role that rewrote it could lift the operator's pause. An interpreter invocation (`python3 -c "open(path,'w').write(...)"`) or a quoted `sh -c` string models neither shape and is not caught, and a target spelled through a variable (`$HOME/...`) is not resolved, so only a pipeline-scoped session is denied it [R-GUARD-BASH-WRITE-BOUNDARY] - see R-RUNS-BASH-WRITE's residual | global, no run required |
 | direct writes to the repo tree by any role whose provider is not a Claude Code subagent [R-APPLY-PATCH-BOUNDARY] | such a provider has no hooks at all to deny anything with; the guarantee is architectural (no direct write path exists for it), backed by `ppl apply-patch`'s separate diff validation (section 10.1) - `ppl_guard.py` makes no check of its own here | not a hook check |
 | tracker write tools, of every known tracker whatever tracker the run names, until the run is in `merge_watch` and the merge observed on the forge is recorded with `ppl merge observed` [R-JIRA-GATE] | owner rule: tracker writes only after merge | requires an active run; scoped as described above (the `isolated` broadening included) - **not** global, and not enforced at all when no run is active |
@@ -364,6 +368,11 @@ for each row, exactly what `ppl_guard.py` requires before it fires:
 | a tracker write, when `agent_type` is one of the roles in `boundary.ROLE_RULES`, before or after the merge: a Bash command that writes a tracker through its CLI [R-TRACKER-CLI-NO-ROLE], or a call to a tracker MCP write tool of any known tracker, every adapter's defaults and the run's own prefixes [R-JIRA-NO-ROLE-TOOL] | the tracker is the orchestrator's, and a worker holding `Bash` could otherwise comment on or close the issue before anyone reviewed the change; issue reads and tracker read tools stay allowed | global, no run required - fires by `agent_type` alone, before `bound_state()` is even looked up |
 | every state-changing `ppl` CLI subcommand, when `agent_type` is one of the roles in `boundary.ROLE_RULES` [R-GUARD-PPL-CLI-DENIED] | `ppl-code-worker` and `ppl-test-worker` both hold `Bash`, and none of the write checks above sees a `ppl <command>` invocation - it writes through ppl's own API, not a shell redirect or a tracked path, so a worker driving its own CLI could mark its own blocking finding fixed or open its own done gate. Read-only lookups (`ppl show`, with `--task <id>` and not a positional id, `ppl status`, `ppl doctor`, `ppl metrics`, `ppl findings list`, `ppl control get`, `ppl routing show`, `ppl approval check`, `ppl mr state`, `ppl review pending`) stay allowed | global, no run required - fires by `agent_type` alone, before `bound_state()` is even looked up |
 | a write-shaped Bash construct (a redirect - `>`, `>>`, `&>`, `>|`, glued to a word like `echo x>f` or spaced, a `cd`'s own redirect included - `tee`, `sed -i`, `cp`, `mv`, `dd`, `rm`, `touch`, `truncate`, `ln`, `install`, `rsync`, `git rm`/`git mv`/`git checkout <ref> -- <path>`/`git restore`; `patch`, `git apply` and the whole-tree git rewriters fail closed as unnameable) whose target resolves inside the active run's repo [R-GUARD-BASH-WRITE-BOUNDARY] | the structured write boundary (`is_role` / `hits_repo` / `boundary.check_path`) covers Edit/Write/MultiEdit/NotebookEdit only, and both workers hold Bash, so `ppl/_assets/hooks/ppl_guard.py:bash_write_boundary_deny` extracts the target out of every such construct and runs it through the same per-role decision `check_path` makes | active run, any writing role or an unroled session - fires whenever the resolved target lands inside the repo, whatever the session's cwd, mirroring R-UNROLED-REPO-WRITE's own "the target path is the honest question" |
+
+**A command written over lines.** The shell drops a backslash and the newline after it before
+it reads a word, so every check reads such a command joined. A backslash that ends a comment or
+a line of a here-document joins nothing, so a command that may hold either is checked as
+written too, and a refusal of either reading is the decision [R-GUARD-CONTINUED-LINES].
 
 **How the `ppl`-CLI row reads a command.** Every occurrence of the word `ppl` in the command
 is scanned, not only the first, and the command denies if ANY of them does not parse into a
@@ -392,10 +401,16 @@ runs in a subshell and gives the cwd back, and across a pipe too, although a pip
 does not move the shell (see R-RUNS-BASH-WRITE's residual), so a relative target resolves
 against the command's own effective directory, not only the session's launch cwd. Every
 occurrence is scanned, not the
-first [R-GUARD-BASH-WRITE-BOUNDARY]. `ln [-s] [-f] target linkname`, `install ... source dest`
+first [R-GUARD-BASH-WRITE-BOUNDARY]. The verb is read behind the words that stand in front of a
+command: `then`, `do`, `else`, `!` and the other reserved words, a case pattern's `)` and a
+function's `f() {`. A `cd` there may run or not, so such a command is judged twice, with every such
+`cd` followed and with none, and either refusal stands [R-GUARD-BASH-WRITE-BOUNDARY].
+`ln [-s] [-f] target linkname`, `install ... source dest`
 and `rsync ... source dest` write their LAST positional argument, exactly like `cp`/`mv` -
 checking the first (the symlink's target, or the source being copied) would be a false deny
-that reads as coverage while denying the wrong path [R-GUARD-BASH-WRITE-BOUNDARY]. The write
+that reads as coverage while denying the wrong path [R-GUARD-BASH-WRITE-BOUNDARY]. With `-t DIR`
+the paths are the sources' names in `DIR`, and a value behind the operands (`-S .bak`) is judged
+beside the operand before it, since GNU's tools read an option there and BSD's do not. The write
 shapes are proven against the code worker specifically: the test worker's read allowlist
 rejects any shape it does not recognise, so a missing write shape would stay hidden behind it
 for that role and show only for the role without that extra layer [R-TEST-WORKER-BASH-READS]
@@ -407,8 +422,8 @@ recipe chains `<build> > /tmp/x.log 2>&1; echo $? > /tmp/x.rc`), so this only ev
 target that resolves inside the active run's repo - the same "the target path is the honest
 question, not the cwd" principle this section already states for R-UNROLED-REPO-WRITE
 [R-GUARD-BASH-WRITE-BOUNDARY]. Fail closed on anything this cannot pin down to a concrete path:
-a command substitution anywhere in the command, an ambiguous `sed -i` (GNU's optional attached
-suffix and BSD's mandatory separate one cannot be told apart lexically), a
+a command substitution anywhere in the command, an ambiguous `sed -i`, `-Ei` or `--in-place` (GNU's
+optional attached suffix and BSD's mandatory separate one cannot be told apart lexically), a
 `tee`/`cp`/`mv`/`rm`/`touch`/`truncate`/`ln`/`install`/redirect missing its argument, a
 single-argument `ln` (linkname implied by cwd and basename rather than named), a relative path
 after a `cd` this cannot resolve (`cd`, `pushd` and `popd` are tracked - `popd` on an empty stack
@@ -449,8 +464,8 @@ apply-patch`. The other state-changing commands, `ppl transition done` and `ppl 
 among them, take no generation, so against a role driving them the `ppl`-CLI row above is the
 only fence, and it is lexical [R-GUARD-PPL-CLI-DENIED].
 
-Post-check as second layer: `ppl transition done` runs `git diff --name-only
-<base_sha>..HEAD` and refuses if the diff escapes the boundary (6.4 rule 4, with the test-
+Post-check as second layer: `ppl transition done` lists the paths that differ between
+`base_sha` and HEAD and refuses if one escapes the boundary (6.4 rule 4, with the test-
 path exemption stated there) [R-DONE-DIFF-BOUNDARY]. That is the only place the post-check runs in v1 - the earlier
 stage transitions do not diff - so during a stage the hook is what catches the modelled
 write shapes (the lexical checks above, with the same residual "what this actually buys"
@@ -474,15 +489,18 @@ this section [R-TEST-WORKER-READ-TOOLS]. What the worker may read is what it may
 one of the run's test patterns matches, or the very directory a `<prefix>/**` pattern covers -
 `tests` under `tests/**`, every `src/test` under `**/src/test/**`, never `pkg/tests` - and a
 directory that is merely named `test` or `tests` is not readable unless a pattern says so
-[R-TEST-WORKER-READ-TOOLS] [R-TEST-PATTERNS-FROM-SNAPSHOT]. A test-worker path, or a Glob
-pattern, with a `..` segment is refused outright, and so is a test-worker write target with
-one: the guard collapses `..` before a symlink is followed and the kernel after, so
-`tests/link/../shop/cart.py` would reach `src/shop/cart.py` through a link in a test directory
-[R-TEST-WORKER-READ-TOOLS] [R-ROLE-TEST-WORKER-MAIN]. A link there still leads a glob or a
-link-following read (`cat tests/*/cart.py`, `grep -R`) elsewhere. No role can plant one - `ln`
-is outside the test worker's Bash and the code worker may not write a test path - short of the
-test worker running its own tests or the repository committing it [R-ROLE-CODE-WORKER-TESTS]
-[R-TEST-WORKER-READ-TOOLS].
+[R-TEST-WORKER-READ-TOOLS] [R-TEST-PATTERNS-FROM-SNAPSHOT]. Outside the run's repo it reads its
+`brief.json` and the `.log` and `.rc` files of the run's scratch directory, each by its own path,
+and any other path there is denied, since the project's own checkout, another lane's worktree, a
+saved diff and a session transcript hold the implementation too [R-TEST-WORKER-READ-TOOLS]. A
+test-worker path, or a Glob pattern, with a `..` segment is refused outright, and so is a
+test-worker write target with one: the guard collapses `..` before a symlink is followed and the
+kernel after, so `tests/link/../shop/cart.py` would reach `src/shop/cart.py` through a link in a
+test directory [R-TEST-WORKER-READ-TOOLS] [R-ROLE-TEST-WORKER-MAIN]. A link there still leads a
+glob or a link-following read (`cat tests/*/cart.py`, `grep -R`) elsewhere. No role can plant
+one - `ln` is outside the test worker's Bash and the code worker may not write a test path -
+short of the test worker running its own tests or the repository committing it
+[R-ROLE-CODE-WORKER-TESTS] [R-TEST-WORKER-READ-TOOLS].
 
 `Bash` is one opaque string, so this half is lexical - and it is an ALLOWLIST, not a
 blocklist, because the requirement is that any command shape that cannot be classified is
@@ -843,8 +861,8 @@ is in it:
   asserts a refusal of something, and nothing checks it is the refusal the row describes
   [R-DOC-RULE-IDS].
 
-As of this commit the table carries 211 rows: 161 `blocking`, 23 `soft` and 27 `n/a`. Of the
-`n/a` rows, 16 are `GAP:` - a rule this design names and no code performs - and 11 are
+As of this commit the table carries 218 rows: 168 `blocking`, 24 `soft` and 26 `n/a`. Of the
+`n/a` rows, 15 are `GAP:` - a rule this design names and no code performs - and 11 are
 `PROPERTY:`. The gaps are the honest output of the matrix: a lane session resumed by hand
 without the lane flags having no guard at all, the stage 6 preconditions being unchecked
 before the push, the session identity a lane's hooks leave unproven (5.4), the
@@ -852,10 +870,10 @@ harness gate recipes of section 11, the three blind spots the matrix has as GAP 
 of its own, a foreign finding's owner not actually being notified (6.6a), the dollar budget
 being spent before a dispatch, whose
 cost is known only after it, so the cap is checked at the next stage boundary instead (12.1),
-and seven rules only prose or a convention holds: the content of a tracker write, the panel's
-own state writes, the studio's write surface, write/forbid disjointness at `ppl boundary set`,
-the briefer returning `SPEC_GAP` instead of inventing, the baseline suite finishing before
-implementation starts, and the keys inside a provider's `params`.
+and six rules only prose or a convention holds: the content of a tracker write, the panel's
+own state writes, the studio's write surface, the briefer returning `SPEC_GAP` instead of
+inventing, the baseline suite finishing before implementation starts, and the keys inside a
+provider's `params`.
 These counts are read back out of `ppl/_assets/rules.toml` by the suite, so this paragraph cannot drift
 from the table it describes [R-DOC-RULE-IDS].
 
@@ -1027,9 +1045,13 @@ denied for any role in `boundary.ROLE_RULES` (all seven generated roles)
 [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. Outside a lane it is
 allowed for an unroled session, so a hook defect cannot lock the operator out of unrelated
 work; in a lane, whose hook commands carry `--task`, an unroled session keeps only Read, Glob
-and Grep [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. In a lane the guard also gives its decision a
-3.0 s deadline, inside the 5 s hook timeout after which Claude Code allows the call, and a
-decision that outruns it is refused the same way [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. A call that asks to
+and Grep, and a call the hook cannot read as a JSON object is refused
+[R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. In a lane the guard also gives its decision a
+3.0 s deadline, inside the 5 s hook timeout, and a decision that outruns it is refused the same
+way [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. A guard that never gets to decide, because it cannot
+start, dies or is timed out, blocks the call too: its entry in the lane's settings carries
+`"onFailure": "block"`, which Claude Code reads from 2.1.295 on, while an older one allows the
+call [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. A call that asks to
 run outside the OS sandbox is the exception: it is denied whoever makes it
 [R-OS-SANDBOX-FAIL-CLOSED]. A role's Bash command
 longer than 4096 characters is denied before any pattern runs, so a padded command cannot
@@ -1094,8 +1116,8 @@ on its own branch, and a start directory holding everything the session loads. U
 machine's `config.toml` `[lanes] max` lanes run at once (1 to 9, 3 when absent), and up to a
 harness's own `harness.toml` `[lanes] max` of that harness (1 to 9, 1 when absent)
 [R-LANE-RESOURCE-ISOLATION]. The registry is `PPL_HOME/lanes.json`: per lane its number, task,
-harness and harness commit, the checkout, the worktree, the start directory, the session id
-and the claude process id. Its writers take `PPL_HOME/lanes.lock`, and the hooks read it
+harness and harness commit, the checkout and its default branch, the worktree, the start
+directory, the session id and the claude process id. Its writers take `PPL_HOME/lanes.lock`, and the hooks read it
 without the lock, since every writer replaces the file whole.
 
 **Starting one.** `ppl lane <link or TASK-ID>`, run in a terminal:
@@ -1184,7 +1206,10 @@ checkout outside its own worktree, and runs no `git worktree` but `list` [R-LANE
 writes no lane's start directory, `PPL_HOME/lanes` or the registry
 [R-LANE-START-DIR-PROTECTED]; drives no other lane's run through `ppl` [R-LANE-CROSS-TASK]; and
 writes neither the checkout's shared `.git/config`, `.git/hooks` and `.git/info` nor another
-lane's git dir [R-LANE-SHARED-GIT-DIR]. The guard's Bash half of each is lexical. The boundary
+lane's git dir [R-LANE-SHARED-GIT-DIR]; pushes to no default branch and spells every push's
+destination in full [R-PUSH-DEFAULT-BRANCH]; and changes no branch through a forge's MCP server
+[R-LANE-FORGE-BRANCH-WRITE]. The guard's Bash half of each is lexical, so protect the default
+branch on the forge as well. The boundary
 for a harness with the OS sandbox profile is the profile's write scope, which holds only the
 lane's own `runs/<TASK-ID>`, `scratch/<TASK-ID>` and `labels/<TASK-ID>`, of the checkout's
 `.git` only `objects`, `refs`, `logs` and the lane's own `worktrees/<id>`, its own worktree and
@@ -1336,8 +1361,8 @@ ppl tracker fetch [--task]       # CLI tracker only (GitHub Issues): gh reads th
                                  # set is refused ILLEGAL_TRANSITION for a CLI tracker until this
                                  # ran [R-TRACKER-FETCH-PROVENANCE]
 ppl boundary set <file>          # write/forbid lists; write must be non-empty and must not
-                                 # contain "**" [R-BOUNDARY-SET-NO-WILDCARD]. Disjointness
-                                 # with forbid is NOT enforced here - see R-BOUNDARY-SET-DISJOINT
+                                 # contain "**" [R-BOUNDARY-SET-NO-WILDCARD]. A glob in both
+                                 # lists and any other key are refused [R-BOUNDARY-SET-DISJOINT]
 ppl baseline record <file>       # base_sha + known failures
 ppl evidence add --check <name> --result pass|fail [--sha <sha>] --log <path> --rc <file>
                                   --generation <n> [--from <role>]
@@ -1370,7 +1395,7 @@ ppl review pending --threads <file> --sha <sha> [--author <name>]
 ppl review answered --thread <id> --sha <sha> --classification <c> --generation <n>
                                   [--last-note-id <id>]
                                   # records a reply in the ledger (threads.json)
-ppl review approved --sha <sha>  # records approval on a SHA
+ppl review approved --sha <sha>  # records approval on a commit, by its full SHA
 ppl merge observed --sha <sha> [--url <url>]
                                   # records the merge seen on the forge, in merge_watch
                                   # only and once; the tracker gate waits for it
@@ -1407,6 +1432,9 @@ ppl routing preset economy|balanced|max
                                  # later takes it
 ppl dispatch --role <r> --in <f> --out <f>    # run a role through its provider adapter
 ppl apply-patch --role <r> --diff <f> --generation <n>  # boundary-validated patch application
+ppl secret-scan --sha <candidate>
+                                 # the secret-scan gate: exit 0 clean, 1 on a finding, 2 when
+                                 # git could not read the run's commits. Read-only
 
 ppl doctor [--task <TASK-ID>] [--forge]
                                   # outside a lane: the setup steps, the models, the default
@@ -1431,7 +1459,8 @@ ppl doctor [--task <TASK-ID>] [--forge]
    (6.10) [R-DONE-VERDICT-PASS]
 2. `verdict.candidate_sha == git rev-parse HEAD`
 3. every acceptance ID in `brief.acceptance` has an evidence receipt on that same SHA
-4. `git diff --name-only <base_sha>..HEAD` is a subset of `boundary.write`, except for
+4. every path `git diff-tree` lists between `base_sha` and HEAD, both sides of a rename
+   (`gitfacts.changed_paths`), is in `boundary.write`, except for
    test sources by the run's test patterns (the `[tests]` globs its harness snapshot froze,
    the Java defaults `**/src/test/**`, `**/*Test.java`, `**/*IT.java`, `**/*Tests.java` when
    absent, and none when the snapshot cannot be trusted, which is a blocker of its own
@@ -1452,9 +1481,9 @@ ppl doctor [--task <TASK-ID>] [--forge]
    a `python3 -c` (or perl/ruby/node) write reaches the same path uncaught, so "only that
    role may write those paths" is a claim about the lexical checks this module makes, not
    a proof that no channel exists.
-5. no unresolved `blocking`-severity finding is open on the `own_diff` track for this
-   candidate SHA, read from the findings registry (6.6a), not from the verdict document
-   itself [R-DONE-OPEN-FINDING]
+5. no `blocking`-severity finding on the `own_diff` track is open, whichever SHA it was found
+   on, or closed by a fix this candidate SHA no longer holds, read from the findings registry
+   (6.6a), not from the verdict document itself [R-DONE-OPEN-FINDING]
 6. retry budget not exhausted - `retry_used < retry_max`, i.e. blocked once `retry_used`
    reaches `retry_max`, not only once it passes it (`budget.spend` refuses any proposed
    spend past the cap, so `retry_used` can reach `retry_max` exactly through a real path
@@ -1488,7 +1517,7 @@ from disk on every `ppl transition done` call, and `ppl boundary set` can rewrit
 file at any time - including after a verdict already recorded PASS. A write boundary of
 `{"write": ["**"]}` matches every path in the tree and makes condition 4 unconditionally
 true, the same shape as a baseline recorded late (Stage 1): rewrite the criterion the gate reads, then
-run the gate. `ppl boundary set` refuses `"**"` outright now
+run the gate. `ppl boundary set` and `ppl brief set` refuse `"**"` outright
 [R-BOUNDARY-SET-NO-WILDCARD].
 
 Refusing `"**"` alone is not enough, because condition 4's freshness cuts both ways: a
@@ -1502,8 +1531,7 @@ acceptance edit does [R-BOUNDARY-SPEC-REVISION-STALE]. The convenience of a chea
 traded away deliberately, because distinguishing a widening from a narrowing in general would
 need a superset check on arbitrary globs this codebase has no way to compute, and a false
 deny here (an unnecessary re-verification) is recoverable while a false allow is not. A
-merely-too-wide-but-not-`"**"` glob is not judged for content here - that is
-`R-BOUNDARY-SET-DISJOINT`'s residual, disclosed separately - and R-DONE-GATE's own residual
+merely-too-wide-but-not-`"**"` glob is not judged for content here, and R-DONE-GATE's own residual
 already discloses that six of the seven done conditions read documents the same session
 wrote.
 
@@ -1582,7 +1610,6 @@ Task state (`state.json`):
   "budgets": {"dispatch_used": 9, "dispatch_norm": 21, "dispatch_hard": 34,
               "retry_used": 0, "retry_max": 3,
               "usd_used": 0.0, "usd_max": 0.0, "prices": {}},
-  "orchestrator": {"pid": 41233, "started_at": "2026-08-31T11:58:02Z"},
   "mr": {"iid": null, "url": null, "approved_sha": null,
          "merged_sha": null, "merged_url": null},
   "last_durable_fact": "focused tests passed on abc123",
@@ -1695,7 +1722,10 @@ in code the candidate never touched (`foreign`) [R-FINDINGS-TRACK-DERIVED]. The 
 argument - `ppl findings add` has no such parameter to accept one through - it is derived
 every time from `gitfacts.changed_paths(repo, base_sha, affected_sha)`: `affected_path`
 either appears in that diff or it does not, and those are the only two answers there are
-[R-FINDINGS-TRACK-DERIVED]. A `foreign` finding must record an `owner` to escalate to, or
+[R-FINDINGS-TRACK-DERIVED]. The path is read as git lists it, so `./src//a.py` is `src/a.py`, and
+one that names neither a file of the candidate nor one the change removes, such as
+`src/a.py:12`, is refused rather than filed as `foreign`, where the change's own defect would
+gate nothing [R-FINDINGS-TRACK-DERIVED]. A `foreign` finding must record an `owner` to escalate to, or
 `ppl findings add` refuses it [R-FINDINGS-FOREIGN-OWNER]; an `own_diff` finding defaults its
 owner to the task itself. A `foreign` finding is born `escalated` at creation, not left
 `open` for a follow-up step someone forgets - but nothing beyond that recorded owner string
@@ -1723,7 +1753,9 @@ real commit that touched `affected_path` between `affected_sha` and the current 
 `affected_path in gitfacts.changed_paths(repo, affected_sha, head)` - the same
 derive-do-not-accept discipline the track already uses, applied to closure instead of "the
 head moved" (which any unrelated commit satisfies, the same hole as the SHA filter above) [R-FINDINGS-FIXED-REQUIRES-PROOF]. The commit checked is
-`fixed_at_sha`, recorded on the finding once it closes.
+`fixed_at_sha`, recorded on the finding once it closes. The done gate takes the same proof again
+against the head it judges: a reset or a revert can take a fix away after its finding was
+closed, and such a finding blocks again [R-FINDINGS-FIXED-REQUIRES-PROOF].
 
 Without the SHA filter a defect can, in principle, be reported again on a
 later candidate before it is fixed. Decided: the protocol is to check first, not to make
@@ -2345,7 +2377,8 @@ baseline in that worktree and makes no branch of its own.
 `base_sha` is write-once and must be an ancestor of HEAD. `ppl baseline record` refuses a
 second call (`ILLEGAL_TRANSITION`) [R-BASELINE-WRITE-ONCE] and refuses a base that HEAD
 does not descend from (`SCHEMA_INVALID`, checked with `git merge-base --is-ancestor`)
-[R-BASELINE-ANCESTOR]. Rule 4 of the terminal
+[R-BASELINE-ANCESTOR]. It takes a commit id and records the whole of it: `HEAD` or the run's
+branch would follow the work commits, and rule 4 would compare the work with itself. Rule 4 of the terminal
 transition (6.4) is a diff from `base_sha` to HEAD, so a baseline recorded after the work
 commit would make that diff empty and the boundary check pass vacuously - the same commit
 value reads identically in git for a legitimate fresh branch (HEAD equals the merge-base,
@@ -2485,7 +2518,11 @@ Per tick:
    (`threads.json`, section 6.6) already answered on this exact `last_note_id`. On GitHub the
    fetched document also keeps each thread's `notes` (`id`, `author`, `path`, `body`), the
    oldest 20 by id with each body cut to 4000 characters, while `note_count` still counts all
-   of them. Only what it returns is classified by `ppl-review-responder` (tier `average`),
+   of them. There the text a reviewer gave a whole review is a thread too, `review-<id>`,
+   resolved once the review is dismissed or the reviewer approves after it: a request for changes
+   made only in that text is in no review comment. Nobody can reply under it, so its draft goes
+   to the owner, and an answered one stays out on every later SHA, unless the answer was a change
+   to make. The pull request's conversation comments are not fetched. Only what it returns is classified by `ppl-review-responder` (tier `average`),
    into exactly one class:
    - `NEEDS_CODE_CHANGE` - re-enter stage 3 with the remark as an additional constraint.
      Full loop: worker -> test-worker -> gates -> verifier. New SHA invalidates approvals.
@@ -2640,9 +2677,10 @@ is an escalation with a resume path rather than a silent halt.
 
 ### 9.4 Hard stop and resume
 
-**Hard stop.** `state.json` records the orchestrator process PID and its process start
-time. Before sending SIGTERM the panel verifies both, so a recycled PID after a crash
-cannot be killed by mistake [R-PANEL-SIGTERM-PID]. SIGTERM only; the pipeline is designed to be resumable, so
+**Hard stop.** `ppl lane` records the PID of the lane's claude process and its start time in
+the lane registry, which no session of the lane can write [R-LANE-START-DIR-PROTECTED]. Before sending
+SIGTERM the panel verifies both, so a recycled PID after a crash cannot be killed by mistake, nor
+a process the run's own files name [R-PANEL-SIGTERM-PID]. SIGTERM only; the pipeline is designed to be resumable, so
 there is no reason to SIGKILL a session that is holding a lease.
 
 **Resume, stated honestly.** The panel does not spawn Claude sessions. Resume only writes a
@@ -2663,13 +2701,20 @@ surface for local runs and holds no credentials of its own: every outward mutati
 trigger is executed by `ppl` or by an orchestrator session using the credentials those
 already have.
 
-Every request must carry the session token `ppl serve` creates at each start: the printed
-URL carries it once, the first load turns it into an `HttpOnly`, `SameSite=Strict` cookie,
-and a request without it is refused [R-STUDIO-SESSION-TOKEN]. A request whose Host header is
+Every request must carry the session `ppl serve` creates at each start, two different random
+values. The token is in the printed URL. The first load sets an `HttpOnly`, `SameSite=Strict`
+cookie with the other value, and the page moves the token from the address into the storage of its
+own origin. The cookie alone opens the pages and the studio's own files, and any other request
+without the token in `X-PPL` is refused [R-STUDIO-SESSION-TOKEN]. The cookie is not enough because
+a browser sends a cookie of 127.0.0.1 to every port there, so any local server the user opens
+learns it, while no other port can read the page's storage. A request whose Host header is
 not `127.0.0.1` or `localhost` on the serving port is refused, so a DNS-rebinding page cannot
 reach the panel through a hostname it controls [R-STUDIO-HOST-CHECK]. A POST or PUT is refused
-unless it carries `X-PPL: 1`, a loopback Origin when it has one, and a JSON content type, so a
-cross-site form cannot submit to it [R-STUDIO-JSON-ONLY].
+unless it carries a loopback Origin when it has one and a JSON content type, so a
+cross-site form cannot submit to it [R-STUDIO-JSON-ONLY]. Every page carries a
+`Content-Security-Policy` that names the studio's own files, and the page's own inline script and
+style by their hashes, as all the browser may run, and no page as one that may frame it
+(R-STUDIO-PAGE-POLICY).
 
 ### 9.6 Studio
 
@@ -2751,7 +2796,10 @@ marks three kinds of shape: free arguments that take any token, an interpreter w
 flag, and a shape with neither a goal nor a flag. The marks are advice: the user's tick
 installs the shape as written. A check and an install each write the request's draft to a
 private directory of their own, removed after, and install validates and installs that copy, so
-a check running beside it cannot change what lands [R-STUDIO-SAME-VALIDATION]. A name ending in `.git`, `.replacing` or `.replaced` is refused on every path that
+a check running beside it cannot change what lands [R-STUDIO-SAME-VALIDATION]. An install over a
+harness of the same name moves the old one whole, git history included, to
+`harnesses/.replaced/<name>-<time>-<n>`, and a new one for the same checkout takes over the
+`memory.toml` and the role notes it does not bring itself. A name ending in `.git`, `.replacing` or `.replaced` is refused on every path that
 installs a harness, the setup harness step and `ppl harness add` included, and the setup harness
 step refuses a relative harness source before it copies anything [R-STUDIO-SAME-VALIDATION].
 
@@ -2771,13 +2819,16 @@ playground's value and repo path that a request sends are read, never written
 takes back what an older ppl wrote for the workspace `config.toml` names, matched by ppl's own
 markers: its hook entries, sandbox block and allow entries, the rendered pipeline skill and the
 `ppl-*` agent files, and `PPL_HOME/os_sandbox.json` [R-STUDIO-WRITE-SURFACE n/a]. A save carries the
-sha256 of the content the page loaded, and it is refused when the file changed since: every
-file of one save is checked before the first write [R-STUDIO-CHANGED-ON-DISK]. The replaced
-content goes to `~/.ppl/studio/history/<key>/`, with `:` and `/` in the key written as `__`,
-one file per version named by its timestamp, the newest 50 versions per file, and a restore
-goes through the same validation as a save. A harness edit is validated on a private copy of
-the installed harness with exactly the bytes the save will write laid over it, removed after the
-check. A harness file that is a symlink is written
+sha256 of the content the page loaded, and it is refused when the file changed since: every file
+of one save is checked before the first write [R-STUDIO-CHANGED-ON-DISK]. The wizard's models
+step sends the hash of the `routing.toml` it loaded the same way, and a model picked for a tier
+is refused when that file changed since [R-STUDIO-CHANGED-ON-DISK]. A preset, a model and an
+Agents page save rewrite the lines of the values that differ, so the comments in `routing.toml`
+stay, as those in `config.toml` do. The replaced content goes to `~/.ppl/studio/history/<key>/`,
+with `:` and `/` in the key written as `__`, one file per version named by its timestamp, the
+newest 50 versions per file, and a restore goes through the same validation as a save. A harness
+edit is validated on a private copy of the installed harness with exactly the bytes the save
+will write laid over it, removed after the check. A harness file that is a symlink is written
 through to its target, which must stay inside the harness directory [R-STUDIO-NO-RAW-PATHS],
 while `routing.toml` may be a symlink to anywhere. What the studio writes at all is held by its
 routes, not by a check [R-STUDIO-WRITE-SURFACE n/a].
@@ -2876,7 +2927,8 @@ Context isolation rides on the same contract: for a role run through `ppl dispat
 assembles the input payload, and an adapter has no channel through which to fetch more than
 it was given. The v1 subagent path has no such payload - the orchestrator composes the
 prompt itself. The test worker still holds `Read`, `Grep`, `Glob` and `Bash`, and the guard
-hook denies all four of them when aimed at a main source inside the active run's repo
+hook denies all four of them when aimed at anything but a test source of the active run's repo,
+its brief or a build log
 [R-TEST-WORKER-READ-TOOLS] [R-TEST-WORKER-BASH-READS] - what remains an instruction in
 `ppl/_assets/templates/ppl-test-worker.md.body` and nothing structural is narrow: the
 orchestrator's own dispatch prompt is checked only lexically, a verbatim diff or added lines
@@ -2959,10 +3011,10 @@ harnesses in `ppl/_assets/defaults/harnesses/`. What a Maven monorepo harness ty
 | IT reports | where failsafe reports land (the root `target/` or the module's), stated in the harness's `skill/` fragments |
 | lint blind spot | when the lint plugin audits main sources only, a green build does not audit test sources, so the test-worker gate runs its own non-ASCII / tab / CRLF check over the test diff |
 | test config poisoning | a test-source `@Configuration` with its own `@ComponentScan` drops Boot's `TypeExcludeFilter` and is scanned into every `@SpringBootTest` context, so the gate flags any new `@Configuration` under test sources |
-| secret scan | before every push, over the full diff |
+| secret scan | before every push, `ppl secret-scan` over every commit since the baseline, its message, file names and binary files included: a key one commit adds and the next removes is published all the same. A scan git cannot answer fails [R-SECRET-SCAN-EVERY-COMMIT]. |
 
-Only the exit-code rule has code behind it, the rest are recipes rendered into the skill
-[R-GATE-REPO-RECIPES n/a].
+Only the exit-code rule and the secret scan have code behind them, the rest are recipes rendered
+into the skill [R-GATE-REPO-RECIPES n/a].
 
 ## 12. Budgets, routing, risk
 
@@ -3137,8 +3189,8 @@ The build is finished when all of these are demonstrably true:
    valid parking record. Destroy prompts for scope and a typed confirmation before it sends
    anything [R-PANEL-TYPED-CONFIRM] - a page-level check a direct POST bypasses, so remote
    state is protected by R-DESTROY-REMOTE-QUEUED underneath it, not by the dialog alone.
-10. The panel's SIGTERM path refuses to signal when the recorded PID's start time does not
-    match [R-PANEL-SIGTERM-PID].
+10. The panel's SIGTERM path signals the lane's recorded claude process, and refuses when that
+    PID's start time does not match [R-PANEL-SIGTERM-PID].
 11. Changing a model is a one-line edit of a tier in `routing.toml`, then `ppl models verify`;
     the next lane takes it, no agent is edited by hand and no workflow step changes.
 12. A worker's output is applied through `ppl apply-patch`, and a patch touching a path
@@ -3182,8 +3234,8 @@ The build is finished when all of these are demonstrably true:
   omission - a verdict for the wrong SHA, an acceptance id with no receipt, a receipt
   claiming `pass` against a non-zero rc - and (b) exactly two facts nothing in the run
   authored: `git rev-parse HEAD` in the run's repo, which binds every receipt and verdict
-  to a real commit [R-DONE-SHA-BINDING], and `git diff --name-only <base_sha>..HEAD`, which is why `base_sha` is
-  write-once and ancestry-checked. `ppl evidence add` defaults its `--sha` to the first of
+  to a real commit [R-DONE-SHA-BINDING], and the paths `git diff-tree` lists between `base_sha`
+  and HEAD, which is why `base_sha` is a whole commit id, write-once and ancestry-checked. `ppl evidence add` defaults its `--sha` to the first of
   those rather than requiring it from the caller, as cheap partial hardening; an explicit
   `--sha` still wins. Genuine
   independence needs a checker that does not share a session with the checked - a CI run,

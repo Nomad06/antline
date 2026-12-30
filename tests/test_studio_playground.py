@@ -302,13 +302,15 @@ class TestPlayground(PlaygroundTestCase):
         self.assertEqual(shown["decision"], direct, shown)
 
     def test_a_read_path_goes_as_typed_because_the_hook_resolves_it_itself(self):
-        for value, decision in (("~/x.java", "allow"), (MAIN_SOURCE, "deny"),
-                                (str(self.repo / MAIN_SOURCE), "deny")):
+        # the hook expands the ~: joined to the repo, the path would name a file inside it
+        for value, words in (("~/x.java", "outside the run's repo"),
+                             (MAIN_SOURCE, "only test sources are visible"),
+                             (str(self.repo / MAIN_SOURCE), "only test sources are visible")):
             with self.subTest(value=value):
                 direct = self.direct_decision("ppl-test-worker", "Read", {"file_path": value})
                 shown = self.check("ppl-test-worker", "Read", value)
-                self.assertEqual(direct, decision)
-                self.assertEqual(shown["decision"], direct, shown)
+                self.assertEqual((direct, shown["decision"]), ("deny", "deny"), shown)
+                self.assertIn(words, shown["reason"])
 
     def test_a_value_naming_a_real_path_is_never_performed(self):
         outside = Path(tmphome.mkdtemp(prefix="pplscratch-"))

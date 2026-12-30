@@ -81,6 +81,23 @@ class TestGithubFetch(unittest.TestCase):
         self.assertEqual(doc["reviews"][0]["state"], "APPROVED")
         self.assertEqual(doc["reviews"][0]["author"], "alice")
 
+    def test_the_text_of_a_whole_review_is_a_thread_of_its_own(self):
+        def review(ident, state, body, login="alice"):
+            return {"id": ident, "user": {"login": login}, "state": state, "body": body,
+                    "commit_id": "abc", "submitted_at": "2026-10-24T10:00:00Z"}
+        doc = github_fetch.fetch("o/r", 5, FakeGh(comments=[], reviews=[
+            review(1, "CHANGES_REQUESTED", "please split this class"),
+            review(2, "COMMENTED", "please rename it", "bob"), review(3, "COMMENTED", " \n"),
+            review(4, "COMMENTED", None), review(5, "APPROVED", "good now", "bob"),
+            review(6, "DISMISSED", "outdated", "carol"), review(7, "PENDING", "a draft", "dan")]))
+        self.assertEqual({thread["id"]: thread["resolved"] for thread in doc["threads"]},
+                         {"review-1": False, "review-2": True, "review-6": True})
+        self.assertEqual(doc["threads"][0], {
+            "id": "review-1", "kind": "review", "author": "alice", "resolved": False,
+            "last_note_id": "1", "last_author": "alice", "note_count": 1,
+            "notes": [{"id": "1", "author": "alice", "path": None,
+                       "body": "please split this class"}]})
+
     def test_threads_carry_their_note_bodies_oldest_first(self):
         comments = [
             {"id": 12, "user": {"login": "hubot"}, "body": "second", "path": "a.py",

@@ -21,8 +21,8 @@ FORMAT = 1
 FORGES = ("gitlab", "github")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Endings that git and setup keep for their own directories: a source ending in
-# .git is cloned, and setup stages a harness in <name>.replacing and retires the
-# installed one to <name>.replaced, removing both. Compared in lower case because
+# .git is cloned, setup stages a harness in <name>.replacing, and an older one retired
+# the installed harness to <name>.replaced. Compared in lower case because
 # a case-insensitive filesystem makes Demo.Replacing the same directory as
 # demo.replacing.
 RESERVED_SUFFIXES = (".git", ".replacing", ".replaced")
@@ -54,7 +54,9 @@ _PLACEHOLDER_RE = re.compile(r"<[A-Za-z_][A-Za-z0-9_-]*>")
 _PLACEHOLDER_FRAGMENTS = ("skill/gates.md", "skill/extra-gates.md")
 SKILL_FRAGMENTS = ("skill/gates.md", "skill/baseline.md", "skill/extra-gates.md",
                    "skill/tracker-close.md")
-FRAGMENTS = SKILL_FRAGMENTS + tuple("templates/%s.part" % role for role in routing.REQUIRED_ROLES)
+# The project's notes on each role, which the Agents page edits.
+NOTE_FRAGMENTS = tuple("templates/%s.part" % role for role in routing.REQUIRED_ROLES)
+FRAGMENTS = SKILL_FRAGMENTS + NOTE_FRAGMENTS
 # Every table and key harness.toml may hold, listed once: validate refuses any
 # other and names the nearest of these. [env] (None) takes any shell variable
 # name, and a key starting with _ is ppl's own (load adds _dir).

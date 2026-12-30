@@ -6,7 +6,7 @@ Every gate writes its exit code to a file, then gets a receipt under its own che
 obvious cause - use the names below verbatim, they are not placeholders.
 
 A pipe returns its tail's exit code, and a red build has been read as green that way, so
-every step below writes `$?` to a file at once instead of trusting scrollback.
+every step below writes its exit code to a file at once instead of trusting scrollback.
 
 Every path below is spelled out literally, on purpose. The guard hook fails closed on a
 redirect whose target it cannot resolve, and a `$VAR/...` or `$(...)` target is exactly
@@ -30,9 +30,11 @@ Fast gates come first: the simplification pass runs before the full gates, so th
 ```bash
 <!-- include: harness/fast-gate-recipes -->
 
-# secret scan before any push - this check name is load-bearing, see above
-git -C <worktree> diff origin/<!-- include: harness/default-branch -->...HEAD | grep -in -e password -e secret -e token -e 'BEGIN [A-Z ]*PRIVATE KEY' \
-  > <!-- include: harness/scratch -->/<TASK-ID>/secrets.log 2>&1; test ! -s <!-- include: harness/scratch -->/<TASK-ID>/secrets.log; echo $? > <!-- include: harness/scratch -->/<TASK-ID>/secrets.rc
+# secret scan before any push - this check name is load-bearing, see above. It reads every
+# commit since the baseline. It fails on a finding, which an added line that only names a
+# password, a secret or a token is too, and when git could not answer
+ppl secret-scan --sha <SHA> > <!-- include: harness/scratch -->/<TASK-ID>/secrets.log 2>&1 \
+  && echo 0 > <!-- include: harness/scratch -->/<TASK-ID>/secrets.rc || echo 1 > <!-- include: harness/scratch -->/<TASK-ID>/secrets.rc
 ppl evidence add --check secret-scan --result <pass|fail from secrets.rc> --sha <SHA> \
   --log <!-- include: harness/scratch -->/<TASK-ID>/secrets.log --rc <!-- include: harness/scratch -->/<TASK-ID>/secrets.rc --generation <GENERATION> \
   --from orchestrator

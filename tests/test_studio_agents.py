@@ -358,6 +358,17 @@ class TestAgentsApi(AgentsTestCase):
         self.assertEqual(status, 200)
         self.assertNotIn("ppl-reflector", tomllib.loads(files.read("routing")["text"])["roles"])
 
+    def test_an_agents_page_save_keeps_the_lines_it_does_not_change(self):
+        _, data, _ = panel_client.call("GET", "/api/agents")
+        doc, old = data["routing"], files.read("routing")["text"].splitlines()
+        doc["roles"]["ppl-verifier"]["params"]["effort"] = "low"
+        status, _, _ = panel_client.call("PUT", "/api/routing",
+                                         body={"config": doc, "hash": data["routing_hash"]})
+        self.assertEqual(status, 200)
+        new = files.read("routing")["text"].splitlines()
+        self.assertEqual((len(new), sum(a != b for a, b in zip(old, new))), (len(old), 1))
+        self.assertTrue(any(line.startswith("#") for line in new))
+
     def test_an_agents_page_save_keeps_by_risk_effort(self):
         # the page edits by_risk for high only and sends the whole document back
         status, data, _ = panel_client.call("GET", "/api/agents")

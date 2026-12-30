@@ -546,6 +546,24 @@ class TestOneRunCannotStopTheReport(IsolatedFleet):
         entry = report["producers"]["claude-code-subagent:opus"]["time_to_acceptance_seconds"]
         self.assertTrue(entry["defined"])
 
+    def test_a_run_whose_log_cannot_be_read_is_skipped(self):
+        good = new_task()
+        write_verdict(good, "a1", "PASS", PRODUCER_A)
+        mark_done(good, "a1")
+        # a count that is no number is a log that cannot be read as well
+        for line in (b'{"event": "usage", "agent_id": "a", "role": "r", "models": {"m": 5}}\n',
+                     b"\xff\n"):
+            bad = new_task()
+            write_verdict(bad, "b1", "PASS", PRODUCER_A)
+            mark_done(bad, "b1")
+            with (paths.run_dir(bad) / "log.jsonl").open("ab") as handle:
+                handle.write(line)
+            out = io.StringIO()
+            with self.subTest(line=line), redirect_stdout(out):
+                self.assertEqual(cli.main(["metrics"]), 0)
+                entry = json.loads(out.getvalue())["producers"]["claude-code-subagent:opus"]
+                self.assertTrue(entry["time_to_acceptance_seconds"]["defined"])
+
     def test_an_archived_run_whose_state_no_json_parse_reads_is_skipped(self):
         # the archived state.json was its lane's to write before destroy moved it, so the
         # fleet's readers, ppl metrics and ppl trail's run lookup, skip it

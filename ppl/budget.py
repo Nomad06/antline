@@ -13,10 +13,10 @@ def spend(task_id, kind, amount=1):
         raise PplError("SCHEMA_INVALID", "unknown budget %r" % kind)
     # a NaN would poison the counter (NaN > cap is never true) and a negative or
     # zero amount would rewind it or log a spend that is none
-    if (isinstance(amount, bool) or not isinstance(amount, (int, float))
+    if (isinstance(amount, bool) or not isinstance(amount, (int, float) if kind == "usd" else int)
             or not math.isfinite(amount) or amount <= 0):
-        raise PplError("SCHEMA_INVALID",
-                       "a %s spend must be a finite number above zero, got %r" % (kind, amount))
+        raise PplError("SCHEMA_INVALID", "a %s spend must be a %s number above zero, got %r"
+                       % (kind, "finite" if kind == "usd" else "whole", amount))
     used_key, cap_key = KINDS[kind]
     state = run.load(task_id)
     budgets = state["budgets"]

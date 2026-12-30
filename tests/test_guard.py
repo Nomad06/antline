@@ -39,6 +39,12 @@ def decide(call, argv=LANE):
     return ppl_guard.decide(call, argv)
 
 
+def decide_in_no_lane(command):
+    """The decision on an unroled session's Bash command in no lane, where the global denials
+    alone decide."""
+    return decide(payload(None, "Bash", {"command": command}, cwd="/tmp/elsewhere"), ())
+
+
 class TestGuard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -160,6 +166,70 @@ class TestGuard(unittest.TestCase):
         self.assertIsNone(decide(
             payload(None, "Edit", {"file_path": "/tmp/somewhere-else/anywhere.java"},
                     cwd="/tmp/somewhere-else")))
+
+    # --- Monitor and PowerShell run a command too ---
+
+    MAIN_SOURCE = "source/core/orders/src/main/java/Foo.java"
+
+    def test_a_monitor_command_is_judged_as_the_bash_it_runs(self):
+        # rule: R-GUARD-SHELL-TOOLS
+        # one command per check that asks for Bash by name
+        state = str(paths.run_dir("DEMO-700") / "state.json")
+        start = str(lanes.start_dir("DEMO-700") / "settings.json")
+        calls = ((None, "git add -A"),
+                 (None, "gh pr merge 7 --squash"),
+                 (None, "echo x > %s" % state),
+                 (None, "echo x > %s" % start),
+                 (None, "echo x > /tmp/repo/%s" % self.MAIN_SOURCE),
+                 (None, 'cd "$D" && ppl show'),
+                 ("ppl-code-worker", "ppl transition done"),
+                 ("ppl-code-worker", "gh issue comment 7 --body done"),
+                 ("ppl-code-worker", "git config user.name x"),
+                 ("ppl-code-worker", "echo x > /tmp/repo/source/other/Foo.java"),
+                 ("ppl-code-worker", "echo " + "x" * ppl_guard.ROLE_COMMAND_LENGTH_LIMIT),
+                 ("ppl-test-worker", "cat " + self.MAIN_SOURCE),
+                 ("ppl-review-responder", "ls"))
+        for agent, command in calls:
+            with self.subTest(agent=agent, command=command[:60]):
+                bash = decide(payload(agent, "Bash", {"command": command}))
+                self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(bash))
+                self.assertEqual(bash, decide(payload(agent, "Monitor", {
+                    "command": command, "description": "watch", "timeout_ms": 60000})))
+        tracker = {"command": "gh issue comment 7 --body done"}
+        self.assertIn("OWNER_DECISION", self.deny_reason(decide(payload(None, "Monitor", tracker))))
+
+    def test_a_monitor_call_that_writes_nothing_is_allowed(self):
+        for watched in ({"command": "tail -f /tmp/build.log | grep --line-buffered -E 'BUILD|ERROR'"},
+                        {"command": "while true; do glab mr view 7; sleep 30; done"},
+                        {"ws": {"url": "wss://example.test/feed"}}):
+            with self.subTest(watched=watched):
+                self.assertIsNone(decide(payload(None, "Monitor", dict(
+                    watched, description="watch", timeout_ms=60000))))
+
+    def test_powershell_is_refused_in_a_lane(self):
+        # rule: R-GUARD-SHELL-TOOLS
+        # the checks read sh, and nothing in this command is a write to them
+        command = "Set-Content /tmp/repo/%s x" % self.MAIN_SOURCE
+        for agent in (None, "ppl-code-worker"):
+            with self.subTest(agent=agent):
+                reason = self.deny_reason(decide(payload(agent, "PowerShell",
+                                                         {"command": command})))
+                self.assertIn("BOUNDARY_VIOLATION", reason)
+                self.assertIn("Bash", reason)
+
+    def test_outside_a_lane_powershell_meets_the_global_denials(self):
+        # rule: R-GUARD-SHELL-TOOLS
+        denied = decide(payload(None, "PowerShell", {"command": "git push --force origin main"}), [])
+        self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(denied))
+        self.assertIsNone(decide(payload(None, "PowerShell", {"command": "Get-ChildItem"}), []))
+
+    def test_a_denied_monitor_call_is_logged_under_its_own_name(self):
+        # rule: R-GUARD-DENIAL-LOGGED
+        self.assertIsNotNone(decide(payload(None, "Monitor", {"command": "git add -A"})))
+        logged = json.loads((paths.run_dir("DEMO-700") / "log.jsonl").read_text(
+            encoding="utf-8").splitlines()[-1])
+        self.assertEqual(("deny", "Monitor", "git add -A"),
+                         (logged["event"], logged["tool"], logged["target"]))
 
     # --- C3: the orchestrator has a write boundary too ---
 
@@ -597,6 +667,25 @@ class TestGuard(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertIn("OWNER_DECISION", self.deny_reason(result))
 
+    def test_a_halt_holds_while_the_run_state_cannot_be_read(self):
+        # rule: R-OPERATOR-HALT-HOOK
+        # rule: R-CONTROL-FAIL-CLOSED
+        run.init("DEMO-711", "u", "/tmp/repo2")
+        fixtures.bind_lane("DEMO-711", "/tmp/repo2")
+        (paths.run_dir("DEMO-711") / "state.json").write_text("{not valid json", encoding="utf-8")
+
+        def orchestrator():
+            result = decide(payload(None, "Bash", {"command": "ls"}, cwd="/tmp/repo2"),
+                            ["--task", "DEMO-711"])
+            return self.deny_reason(result) if result else ""
+        self.assertEqual(orchestrator(), "")
+        control.set_command("DEMO-711", "pause")
+        self.assertIn("OWNER_DECISION run DEMO-711 is paused by the operator", orchestrator())
+        control.set_command("DEMO-711", "destroy", scope="local")
+        self.assertIn("OWNER_DECISION run DEMO-711 is destroyed by the operator", orchestrator())
+        (paths.run_dir("DEMO-711") / "control.json").write_text("{", encoding="utf-8")
+        self.assertIn("OWNER_DECISION control file", orchestrator())
+
     def test_broken_run_state_denies_a_boundary_sensitive_edit(self):
         # The concrete case that matters: a real write, not just an inert `ls`,
         # must be denied while state cannot be read - not merely non-crashing.
@@ -724,9 +813,11 @@ class TestGuard(unittest.TestCase):
             "ppl-code-worker", "Bash", {"command": "git push --force origin x"})))
 
     def test_plain_git_push_is_allowed(self):
-        # regression guard: the -f pattern must not over-match an ordinary push
+        # regression guard: the -f pattern must not over-match an ordinary push. What a lane's
+        # push may update is R-PUSH-DEFAULT-BRANCH's (test_guard_lanes)
+        self.assertIsNone(decide_in_no_lane("git push origin main"))
         self.assertIsNone(decide(payload(
-            "ppl-code-worker", "Bash", {"command": "git push origin main"})))
+            "ppl-code-worker", "Bash", {"command": "git push origin HEAD:refs/heads/x"})))
 
     def test_refspec_force_push_is_denied(self):
         # rule: R-GIT-FORCE-PUSH
@@ -753,8 +844,7 @@ class TestGuard(unittest.TestCase):
                         "git push origin main 2>&1 && git log --grep +x",
                         "git push origin main &>/dev/null; echo +x",
                         "git push origin main & echo +x"):
-            self.assertIsNone(decide(payload(
-                "ppl-code-worker", "Bash", {"command": command})), command)
+            self.assertIsNone(decide_in_no_lane(command), command)
 
     def test_the_refspec_span_stays_fast_on_fd_redirects(self):
         # rule: R-GIT-FORCE-PUSH
@@ -898,8 +988,7 @@ class TestGuard(unittest.TestCase):
         for command in ("git -c push.default=current push origin main",
                         "git -C /tmp/x status -s",
                         "git stash push -u -m tag"):
-            self.assertIsNone(decide(payload(None, "Bash", {"command": command})),
-                              command)
+            self.assertIsNone(decide_in_no_lane(command), command)
 
     def test_git_denials_see_a_terminator_glued_to_the_option(self):
         # rule: R-GIT-ADD-ALL, R-GIT-STASH, R-GIT-FORCE-PUSH
@@ -973,8 +1062,7 @@ class TestGuard(unittest.TestCase):
                         "git push -u origin x",
                         "git push -4 origin x",
                         "git push --follow-tags origin x"):
-            self.assertIsNone(decide(payload(None, "Bash", {"command": command})),
-                              command)
+            self.assertIsNone(decide_in_no_lane(command), command)
         # A long option run has one parse whether the dangerous option follows
         # or not, so both shapes are decided at once.
         for command, denied in (("git add " + "-v " * 2000 + "-A", True),
@@ -1065,8 +1153,41 @@ class TestGuard(unittest.TestCase):
         for command in ('git commit -m "add -A later"',
                         "git commit -m 'stash'",
                         "git push origin main"):
-            self.assertIsNone(decide(payload(None, "Bash", {"command": command})),
-                              command)
+            self.assertIsNone(decide_in_no_lane(command), command)
+
+    def test_a_command_written_over_lines_is_judged_as_the_shell_joins_it(self):
+        # rule: R-GUARD-CONTINUED-LINES
+        # the shell drops a backslash and the newline after it before it reads a word
+        for agent, command in (
+                (None, "git push --force origin x"), (None, "git push origin +x"),
+                (None, "git add -A"), (None, "git reset --hard HEAD"), (None, "git stash pop"),
+                (None, "gh pr merge 7"), (None, "gh pr review 7 --approve"),
+                (None, "glab mr merge 7"), (None, "git worktree remove /x/y"),
+                (None, "git push origin main"),
+                ("ppl-code-worker", "git config core.hooksPath /x"),
+                ("ppl-code-worker", "sed -i s/a/b/ source/other/Foo.java"),
+                ("ppl-code-worker", "git checkout HEAD~1 -- source/other/Foo.java")):
+            for tool in ("Bash", "Monitor"):
+                for at in [i for i, char in enumerate(command) if char == " "] + [2]:
+                    split = command[:at] + "\\\n" + command[at:]
+                    with self.subTest(agent=agent, tool=tool, command=split):
+                        self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(
+                            decide(payload(agent, tool, {"command": split}))))
+        # a backslash that ends a comment or a quoted line joins nothing, so the command is
+        # judged as written too
+        for command in ("# note \\\ngit push --force origin x",
+                        "cat <<'E'\nnote \\\nE\ngit push --force origin x"):
+            with self.subTest(command=command):
+                self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(
+                    decide(payload(None, "Bash", {"command": command}))))
+
+    def test_a_harmless_command_written_over_lines_is_allowed(self):
+        for command in ("mvn -q \\\n  -Dtest=OrdersIT \\\n  test",
+                        "git commit \\\n  -m 'add -A later'",
+                        "git push -u origin \\\n  refs/heads/x:refs/heads/x",
+                        "cat > /tmp/notes.md <<'E'\nfirst \\\nsecond\nE"):
+            with self.subTest(command=command):
+                self.assertIsNone(decide(payload(None, "Bash", {"command": command})))
 
     # --- finding 3: a Bash write into runs/ bypassed the run-state protection
     # entirely, since only file_path-style tool_input was inspected ---
@@ -1304,6 +1425,205 @@ class TestGuard(unittest.TestCase):
             result = decide(payload("ppl-code-worker", "Bash", {"command": command}))
             self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(result), command)
             self.assertIn(why, self.deny_reason(result), command)
+
+    def role_write(self, command, agent="ppl-code-worker", cwd="/tmp/repo"):
+        """What the role is told about a Bash write, "" when it is allowed."""
+        result = decide(payload(agent, "Bash", {"command": command}, cwd=cwd))
+        return self.deny_reason(result) if result else ""
+
+    def assert_only_the_test_source_is_denied(self, code, shapes):
+        """Each of `shapes` is refused with `code` with a test source for its %s and allowed
+        with a source file of the code worker's own."""
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                orders = "source/core/orders"
+                denied = self.role_write(shape % (orders + "/src/test/java/FooTest.java"))
+                self.assertIn(code, denied)
+                self.assertIn("may not write test sources: %s/src/test/java/FooTest.java" % orders, denied)
+                self.assertEqual(self.role_write(shape % (orders + "/Foo.java")), "")
+
+    def test_a_write_behind_a_reserved_word_gets_the_role_decision(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        # `do cp a b` runs cp: the verb is not the segment's first word
+        self.assert_only_the_test_source_is_denied("BOUNDARY_VIOLATION", (
+            "for f in a b; do cp /tmp/x %s; done",
+            "for f in a b\ndo\n  cp /tmp/x %s\ndone",
+            "if true; then cp /tmp/x %s; fi",
+            "if false; then :; else cp /tmp/x %s; fi",
+            "if false; then :; elif cp /tmp/x %s; then :; fi",
+            "if cp /tmp/x %s; then :; fi",
+            "while cp /tmp/x %s; do break; done",
+            "until ! cp /tmp/x %s; do :; done",
+            "! cp /tmp/x %s",
+            "if true; then { cp /tmp/x %s; }; fi",
+            "if true; then (cp /tmp/x %s); fi",
+            "if true; then if true; then ! cp /tmp/x %s; fi; fi",
+            "ls | while read -r f; do tee %s; done",
+            "time { cp /tmp/x %s; }",
+            "time ! cp /tmp/x %s",
+            "noglob cp /tmp/x %s"))
+
+    def test_a_write_in_a_case_arm_or_a_function_body_gets_the_role_decision(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        self.assert_only_the_test_source_is_denied("BOUNDARY_VIOLATION", (
+            "case a in a) cp /tmp/x %s;; esac",
+            "case a in (a) cp /tmp/x %s;; esac",
+            "case a in b) :;; a|c) cp /tmp/x %s;; esac",
+            "case a in\n  a)\n    cp /tmp/x %s\n    ;;\nesac",
+            "f() { cp /tmp/x %s; }; f",
+            "f () (cp /tmp/x %s); f",
+            "function f { cp /tmp/x %s; }; f",
+            "function f() { cp /tmp/x %s; }; f",
+            "for f (a b) cp /tmp/x %s"))
+
+    def test_a_cd_behind_a_reserved_word_moves_the_shell(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        for command in ("if cd source/core/orders; then cp /tmp/x src/test/java/FooTest.java; fi",
+                        "case a in a) cd source/core/orders; tee src/test/java/FooTest.java;; esac",
+                        "for d in 1; do cd source/core/orders && touch src/test/java/A.java; done"):
+            with self.subTest(command=command):
+                self.assertIn("may not write test sources", self.role_write(command))
+        # and it may never run: the write behind it is judged from where the shell was too
+        for command in ("if false; then cd source/core/orders; fi; echo x > Foo.java",
+                        "case a in b) cd source/core/orders;; esac; touch Foo.java",
+                        "f() { cd source/core/orders; }; touch Foo.java",
+                        "while false; do pushd source/core/orders; done; cp /tmp/x Foo.java",
+                        "pushd source/core/orders; if false; then popd; fi; touch src/test/java/A.java"):
+            with self.subTest(command=command):
+                self.assertIn("BOUNDARY_VIOLATION", self.role_write(command))
+        # a directory it cannot read leaves a later relative write unplaced
+        self.assertIn("could not be resolved",
+                      self.role_write("for d in a b; do cd $d; touch Foo.java; done"))
+        self.assertEqual(self.role_write("cd /tmp && if true; then cd x; fi; touch y"), "")
+
+    def test_a_reserved_word_that_is_an_argument_hides_nothing_and_adds_nothing(self):
+        for command in ("echo then cp /tmp/x source/core/orders/src/test/java/FooTest.java",
+                        "grep do source/core/orders/src/test/java/FooTest.java",
+                        "echo 'if cp a b' in case",
+                        "for f in cp mv rm; do echo $f; done",
+                        "case cp in cp) echo rm;; esac",
+                        "(ls) # cp /tmp/x source/core/orders/src/test/java/FooTest.java"):
+            with self.subTest(command=command):
+                self.assertEqual(self.role_write(command), "")
+        self.assertIn("may not write test sources",
+                      self.role_write("function > source/core/orders/src/test/java/FooTest.java"))
+
+    def test_every_spelling_of_sed_in_place_is_a_write(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        source = "source/core/orders/Foo.java"
+        for flags in ("-Ei", "-nEi.bak", "-ri", "-E -i", "--in-place", "--in-place=.bak", "--in-pl",
+                      "-I ''", "-nI .bak", "-i.bak"):
+            with self.subTest(flags=flags):
+                self.assertIn("could not be resolved",
+                              self.role_write("sed %s 's/a/b/' %s" % (flags, source)))
+        # read by the raw text once a substitution hides the words
+        self.assertIn("BOUNDARY_VIOLATION", self.role_write("sed -Ei \"$(cat /tmp/s)\" " + source))
+        for flags in ("-n", "-E", "-e's/i/I/'", "-ne 's/i/j/p' -e", "-nf /tmp/i.sed -e",
+                      "--expression=s/i/j/ -e", "--quiet"):
+            with self.subTest(allowed=flags):
+                self.assertEqual(self.role_write("sed %s 's/a/b/' %s" % (flags, source)), "")
+
+    def test_a_copy_into_a_named_directory_is_judged_by_the_paths_it_writes(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        tests, orders = "source/core/orders/src/test/java", "source/core/orders"
+        for shape in ("cp -t %s /tmp/Foo.java", "cp -t%s /tmp/Foo.java", "cp -rvt %s /tmp/Foo.java",
+                      "cp /tmp/Foo.java -t %s", "cp --target-directory=%s /tmp/Foo.java",
+                      "cp --target-directory %s /tmp/Foo.java", "cp --target=%s /tmp/Foo.java",
+                      "mv -t %s /tmp/Foo.java", "install -m 644 -t %s /tmp/Foo.java",
+                      "install -Dm644 -t %s /tmp/Foo.java", "ln -st %s /tmp/Foo.java"):
+            with self.subTest(shape=shape):
+                denied = self.role_write(shape % tests)
+                self.assertIn("BOUNDARY_VIOLATION", denied)
+                self.assertIn("may not write test sources: %s/Foo.java" % tests, denied)
+                self.assertEqual(self.role_write(shape % orders), "")
+
+    def test_an_option_value_behind_the_operands_is_not_the_destination(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        test_source = "source/core/orders/src/test/java/FooTest.java"
+        for shape in ("cp /tmp/x %s -S .bak", "cp /tmp/x %s --suffix .bak",
+                      "cp /tmp/x %s --suf .bak", "mv /tmp/x %s -S .bak",
+                      "install /tmp/x %s -m 644", "install /tmp/x %s -Dm 644",
+                      "install /tmp/x %s --mode 644 --owner me", "ln -s /tmp/x %s -S .bak",
+                      "rsync /tmp/x %s --exclude y", "rsync /tmp/x %s -e ssh -v"):
+            with self.subTest(shape=shape):
+                self.assertIn("may not write test sources", self.role_write(shape % test_source))
+        # BSD's tools read no option behind an operand: there the last word is the destination
+        for command in ("cp /tmp/FooTest.java /tmp/x -S " + test_source,
+                        "cp /tmp/a -t /tmp /tmp/b " + test_source):
+            with self.subTest(command=command):
+                self.assertIn("may not write test sources", self.role_write(command))
+        self.assert_only_the_test_source_is_denied("BOUNDARY_VIOLATION", (
+            "install --strip /tmp/x %s", "cp -- /tmp/x %s", "cp -S .bak /tmp/x %s",
+            "install -m 644 -o me /tmp/x %s"))
+        self.assertEqual(self.role_write("rsync -a --exclude y /tmp/x source/core/orders/Foo.java"), "")
+
+    def test_a_zsh_clobber_redirect_writes_its_file(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        # Claude Code runs Bash commands in the user's shell, zsh on a Mac
+        self.assert_only_the_test_source_is_denied("BOUNDARY_VIOLATION", (
+            "echo x >>| %s", "echo x >>& %s", "echo x &>| %s", "echo x &>>| %s"))
+        orders = "/tmp/repo/source/core/orders"
+        for core in (">! ", ">!", "2>! ", ">>! ", ">&! ", ">>&! ", "&>! ", "&>>! "):
+            with self.subTest(core=core):
+                self.assertIn("may not write test sources", self.role_write(
+                    "echo x %s%s/src/test/java/FooTest.java" % (core, orders), cwd="/tmp"))
+                self.assertEqual(self.role_write("echo x %s%s/Foo.java" % (core, orders),
+                                                 cwd="/tmp"), "")
+        # bash reads the same text as a redirect to a file whose name starts with the `!`
+        self.assertIn("! is outside the write boundary",
+                      self.role_write("mvn test >! /tmp/build.log 2>&1"))
+
+    def test_a_dotdot_behind_a_link_is_judged_where_the_kernel_writes(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY, R-ROLE-CODE-WORKER-TESTS
+        repo = Path(tmphome.mkdtemp(prefix="linked-")) / "repo"
+        for folder in ("source/core/orders/src/test/java/deep", "source/core/orders/main"):
+            (repo / folder).mkdir(parents=True)
+        link = repo / "source/core/orders/main/link"
+        link.symlink_to(repo / "source/core/orders/src/test/java/deep")
+        patterns = ppl_guard.test_patterns("DEMO-700")
+
+        def judged(command):
+            result = ppl_guard.bash_write_boundary_deny(
+                command, {"cwd": str(repo)}, "ppl-code-worker", True, "DEMO-700",
+                {"repo": str(repo)}, patterns)
+            return self.deny_reason(result) if result else ""
+        for verb in ("cp /tmp/x ", "echo x > ", "touch "):
+            with self.subTest(verb=verb):
+                self.assertIn("may not write test sources",
+                              judged(verb + "source/core/orders/main/link/../FooTest.java"))
+                self.assertIn("may not write test sources",
+                              judged(verb + "%s/../FooTest.java" % link))
+                self.assertEqual(judged(verb + "source/core/orders/main/../Foo.java"), "")
+
+    def test_an_edit_with_a_dotdot_behind_a_link_is_judged_both_ways(self):
+        # rule: R-ROLE-CODE-WORKER-TESTS, R-ROLE-CODE-WORKER-BOUNDARY
+        # Claude Code may collapse .. in the text, the kernel follows the link first
+        home = Path(tmphome.mkdtemp(prefix="linked-"))
+        repo = home / "repo"
+        for folder in ("source/core/orders/src/test/java/deep", "source/core/orders/a/b/c"):
+            (repo / folder).mkdir(parents=True)
+        orders = repo / "source/core/orders"
+        (orders / "to_tests").symlink_to(orders / "src/test/java/deep")
+        (orders / "to_depth").symlink_to(orders / "a/b/c")
+        run.init("DEMO-790", "u", str(repo))
+        store.write_json(paths.run_dir("DEMO-790") / "boundary.json",
+                         {"write": ["source/core/orders/**"], "forbid": []})
+        store.write_json(paths.run_dir("DEMO-790") / "harness.json",
+                         store.read_json(paths.run_dir("DEMO-700") / "harness.json"))
+        fixtures.bind_lane("DEMO-790", str(repo))
+        # the first by the kernel's reading, the other two by the text's: core/Foo.java and,
+        # outside the repo, outside.txt
+        for spelled in ("to_tests/../Foo.java", "to_depth/../../Foo.java",
+                        "to_depth/../../../../../../orders/../../../outside.txt"):
+            with self.subTest(spelled=spelled):
+                result = decide(payload("ppl-code-worker", "Write",
+                                        {"file_path": str(orders / spelled), "content": "x"},
+                                        cwd=str(repo)), ["--task", "DEMO-790"])
+                self.assertIsNotNone(result, "the call was allowed")
+                self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(result))
+        self.assertIsNone(decide(payload(
+            "ppl-code-worker", "Write", {"file_path": str(orders / "a/../Foo.java"), "content": "x"},
+            cwd=str(repo)), ["--task", "DEMO-790"]))
 
     def test_the_wrapper_unwrap_stays_linear(self):
         # rule: R-RUNS-BASH-WRITE
@@ -2089,6 +2409,64 @@ class TestGuard(unittest.TestCase):
         target = str(paths.run_dir("DEMO-700") / "brief.json")
         self.assertIsNone(decide(payload(
             "ppl-test-worker", "Read", {"file_path": target})))
+
+    def test_test_worker_reads_its_build_logs_and_the_brief_in_its_scratch_directory(self):
+        scratch = paths.home() / "scratch" / "DEMO-700"
+        for tool, tool_input in (
+                ("Read", {"file_path": str(scratch / "focused.log")}),
+                ("Read", {"file_path": str(scratch / "gates" / "focused.rc")}),
+                ("Read", {"file_path": str(scratch / "brief.json")}),
+                ("Grep", {"pattern": "FAIL", "path": str(scratch / "focused.log")})):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                self.assertIsNone(decide(payload("ppl-test-worker", tool, tool_input,
+                                                 cwd=str(lanes.start_dir("DEMO-700")))))
+
+    def test_test_worker_reads_nothing_else_outside_the_repo(self):
+        # rule: R-TEST-WORKER-READ-TOOLS
+        # The main checkout and the other lanes' worktrees hold the same product code, and a
+        # session transcript or a saved diff holds the change itself.
+        home, run_dir = paths.home(), paths.run_dir("DEMO-700")
+        scratch = home / "scratch" / "DEMO-700"
+        outside = [
+            "/tmp/repo-main/source/core/orders/Foo.java",
+            "/tmp/repo-main/source/core/orders/src/test/java/FooTest.java",
+            "~/.claude/projects/x/0b1c/subagents/agent-1.jsonl",
+            "~/.claude/projects/x/0b1c/tool-results/b1.txt",
+            str(home / "scratch" / "DEMO-701" / "build.log"),
+            str(home / "runs" / "DEMO-701" / "brief.json"),
+            str(scratch / "change.diff"), str(scratch / "verdict.json"),
+            str(scratch) + "-other/focused.log",
+            str(run_dir / "findings.json"), str(run_dir / "brief.json.bak"),
+        ]
+        start = str(lanes.start_dir("DEMO-700"))
+        calls = [("Read", {"file_path": path}) for path in outside]
+        calls += [("Grep", {"pattern": "x", "path": path}) for path in outside]
+        # a directory is read whole, whatever lies in it, and a Glob's root is a directory
+        calls += [("Grep", {"pattern": "x", "path": path})
+                  for path in ("/tmp/repo-main", "/", str(home), str(scratch), str(run_dir))]
+        calls += [("Glob", {"pattern": "**/*.java", "path": path})
+                  for path in ("/tmp/repo-main", "/", str(scratch))]
+        # neither names a path: the session cwd, the lane's start directory
+        calls += [("Grep", {"pattern": "x"}), ("Glob", {"pattern": "**/*"})]
+        for tool, tool_input in calls:
+            with self.subTest(tool=tool, tool_input=tool_input):
+                result = decide(payload("ppl-test-worker", tool, tool_input, cwd=start))
+                self.assertIsNotNone(result, "the call was allowed")
+                self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(result))
+                self.assertIn("outside the run's repo", self.deny_reason(result))
+
+    def test_test_worker_log_that_is_a_link_to_product_code_is_denied(self):
+        # rule: R-TEST-WORKER-READ-TOOLS
+        scratch = paths.home() / "scratch" / "DEMO-700"
+        scratch.mkdir(parents=True, exist_ok=True)
+        elsewhere = Path(tmphome.mkdtemp(prefix="elsewhere-"))
+        (elsewhere / "Foo.java").write_text("class Foo {}\n")
+        link = scratch / "linked.log"
+        link.symlink_to(elsewhere / "Foo.java")
+        self.addCleanup(link.unlink)
+        result = decide(payload("ppl-test-worker", "Read", {"file_path": str(link)}))
+        self.assertIsNotNone(result, "the call was allowed")
+        self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(result))
 
     def test_test_worker_cat_of_main_source_is_denied(self):
         # rule: R-TEST-WORKER-BASH-READS
@@ -3173,7 +3551,7 @@ class TestGuard(unittest.TestCase):
                 self.assertIn("/baseline-", command)
                 for placeholder, value in (("<worktree>", "/tmp/repo"), ("<module>", "m"),
                                            ("<test_class>", "FooTest"),
-                                           ("<TASK-ID>", "DEMO-700"),
+                                           ("<TASK-ID>", "DEMO-700"), ("<SHA>", "abc123"),
                                            ("<default-branch>", "master")):
                     command = command.replace(placeholder, value)
                 self.assertIsNone(re.search(r"<[A-Za-z]", command), command)
@@ -3228,6 +3606,49 @@ class TestGuard(unittest.TestCase):
             self.assertIsNone(decide(payload(None, "Bash", {"command": "gh pr view 7"})))
         finally:
             snap.write_text(saved, encoding="utf-8")
+
+    def test_glab_merge_approve_and_resolve_are_denied_for_everyone(self):
+        # rule: R-FORGE-GLAB-NO-APPROVE-MERGE
+        for command, why in (
+                ("glab mr merge 7", "a human performs the merge"),
+                ("glab mr accept 7 --yes", "a human performs the merge"),
+                ("git push -o merge_request.auto_merge origin HEAD:refs/heads/x",
+                 "a human performs the merge"),
+                ("glab mr approve 7", "never approves its own merge request"),
+                ("glab mr note resolve 7 3107030349", "only the remark author may resolve")):
+            for agent, argv in ((None, LANE), ("ppl-code-worker", LANE), (None, ())):
+                with self.subTest(command=command, agent=agent, argv=argv):
+                    reason = self.deny_reason(decide(
+                        payload(agent, "Bash", {"command": command}), argv))
+                    self.assertIn("BOUNDARY_VIOLATION", reason)
+                    self.assertIn(why, reason)
+        for command in ("glab mr view 7", "glab mr create --fill --title 'Fix merge order'"):
+            with self.subTest(allowed=command):
+                self.assertIsNone(decide(payload(None, "Bash", {"command": command})))
+
+    def test_a_merge_approve_or_resolve_call_is_denied_under_any_server_name(self):
+        # rule: R-MCP-MERGE-MR, R-MCP-APPROVE-MR, R-MCP-RESOLVE-THREAD
+        # a server registered under a name no adapter knows, and the newer tools that take the
+        # verb as an argument
+        for tool, arguments, why in (
+                ("mcp__claude_ai_Corp__accept_merge_request", {"sha": "a"},
+                 "a human performs the merge"),
+                ("mcp__corp__merge_pull_request", {}, "a human performs the merge"),
+                ("mcp__GitLab-MCP__create_merge_request_note", {"body": "/merge"},
+                 "a human performs the merge"),
+                ("mcp__github__pull_request_review_write", {"method": "create", "event": "APPROVE"},
+                 "never approves its own"),
+                ("mcp__github__pull_request_review_write", {"method": "resolve_thread"},
+                 "only the remark author may resolve"),
+                ("mcp__GitLab-MCP__update_merge_request_discussion_note", {"resolved": True},
+                 "only the remark author may resolve")):
+            for argv in (LANE, ()):
+                with self.subTest(tool=tool, arguments=arguments, argv=argv):
+                    reason = self.deny_reason(decide(payload(None, tool, arguments), argv))
+                    self.assertIn("BOUNDARY_VIOLATION", reason)
+                    self.assertIn(why, reason)
+        self.assertIsNone(decide(payload(
+            None, "mcp__GitLab-MCP__create_merge_request_note", {"body": "Fixed in abc1234."})))
 
     def test_gh_merge_is_denied_under_a_gitlab_run_too(self):
         # rule: R-FORGE-GH-NO-APPROVE-MERGE
@@ -3324,7 +3745,8 @@ class TestGuard(unittest.TestCase):
         # rule: R-REVIEW-RESPONDER-BASH-SHAPES
         self._responder_with_github_forge()
         for command in ("cat src/main/java/Foo.java", "gh pr comment 7 -b hi", "gh pr close 7",
-                        "git -C /work/repo show --no-ext-diff --no-textconv abc1234; rm -rf /tmp/x"):
+                        "git -C /work/repo show --no-ext-diff --no-textconv abc1234; rm -rf /tmp/x",
+                        "git -C /work/repo show --no-ext-diff --no-textconv abc1234 & rm /tmp/x"):
             self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(self._responder_bash(command)),
                           command)
 
@@ -3489,6 +3911,24 @@ class TestGuard(unittest.TestCase):
             with self.subTest(no_lane=tool):
                 self.assertEqual(self.run_main(payload(None, tool, tool_input), [],
                                                broken)[0], "")
+
+    def test_a_call_the_hook_cannot_read_is_refused_in_a_lane(self):
+        # rule: R-GUARD-INTERNAL-ERROR-DENIES-ROLES
+        # no tool and no role to judge it by, so nothing says it is a read
+        for text in ("", "not json", "{", "[]", "null", '"Bash"', "[" * 100000):
+            for argv, refused in ((LANE, True), (["--task"], True), ([], False)):
+                stdout = io.StringIO()
+                with self.subTest(text=text[:10], argv=argv), \
+                        mock.patch.object(sys, "argv", ["ppl_guard.py"] + list(argv)), \
+                        mock.patch.object(sys, "stdin", io.StringIO(text)), \
+                        contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(ppl_guard.main(), 0)
+                    out = stdout.getvalue()
+                    if refused:
+                        self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(json.loads(out)))
+                    else:
+                        self.assertEqual(out, "")
 
     def test_the_floor_and_the_guard_leave_a_lane_the_same_reads(self):
         # R65: the floor cannot import the guard, so it names the tools itself

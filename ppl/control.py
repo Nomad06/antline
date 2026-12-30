@@ -5,7 +5,8 @@ from .errors import PplError
 
 COMMANDS = ("pause", "resume", "stop", "destroy")
 SCOPES = ("local", "full")
-HALTING = ("pause", "stop", "destroy")
+# each command that halts a run, and what a refusal calls the run then
+HALTING = {"pause": "paused", "stop": "stopped", "destroy": "destroyed"}
 
 
 def _path(task_id):
@@ -90,8 +91,8 @@ def enforce(task_id, refresh=True):
                            "continue." % (task_id, record["reason"]))
         if record["command"] in HALTING:
             raise PplError("OWNER_DECISION",
-                           "run %s is %sd by the operator since %s. Resume from the panel."
-                           % (task_id, record["command"], record["requested_at"]))
+                           "run %s is %s by the operator since %s. Resume from the panel."
+                           % (task_id, HALTING[record["command"]], record["requested_at"]))
     # Reached only when nothing above raised: this call is real control-plane
     # activity (the command is about to proceed), so the inactivity clock
     # restarts from here. See R-WATCHDOG-DEADLINE. `refresh=False` is for a

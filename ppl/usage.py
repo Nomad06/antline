@@ -281,8 +281,14 @@ def total(counts):
     return sum(counts.get(name, 0) for name in COUNTS)
 
 
+def _is_amount(value):
+    return is_count(value) and value >= 0 or type(value) is int and value > 0
+
+
 def run_usage(directory):
-    """{role: {model: counts}} from the newest usage event per agent id."""
+    """{role: {model: counts}} from the newest usage event per agent id. A count that is no
+    number >= 0 is refused: left out it would understate what the run spent. An int past what
+    a float holds passes, and dollars prices it at 0: one such event breaks no later read."""
     newest = {}
     for event in store.read_log_at(directory):
         if not isinstance(event, dict) or event.get("event") != "usage":
@@ -296,7 +302,13 @@ def run_usage(directory):
             continue
         newest[key] = event
     roles = {}
-    for event in newest.values():
+    for key, event in newest.items():
+        for model, counts in event["models"].items():
+            if not isinstance(counts, dict) or not all(map(_is_amount, counts.values())):
+                raise PplError("SCHEMA_INVALID",
+                               "%s: the last usage event of agent %s holds a count for %s that is "
+                               "no number >= 0, correct or remove that line"
+                               % (os.path.join(str(directory), "log.jsonl"), key, model))
         role = event.get("role") if isinstance(event.get("role"), str) else "unknown"
         roles[role] = add(roles.get(role, {}), event["models"])
     return roles

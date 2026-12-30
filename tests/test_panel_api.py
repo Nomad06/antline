@@ -2,8 +2,10 @@ import io
 import itertools
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -18,6 +20,7 @@ from unittest import mock
 # tests/ is not a package, so the helper next to this file is imported
 # by path. It must be imported before PPL_HOME is chosen below.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixtures
 import tmphome
 import panel_client
 HOME = tmphome.mkdtemp(prefix="pplhome-")
@@ -224,22 +227,75 @@ class TestPanelApi(unittest.TestCase):
             server.handle_control(ghost_task, {"command": "pause"})
         self.assertFalse(paths.run_dir(ghost_task).exists())
 
+    def process(self):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def session(self, **recorded):
+        """The task's lane with a real process as its session, registered as ppl lane does."""
+        process = self.process()
+        recorded.setdefault("started", run.process_started_at(process.pid))
+        fixtures.bind_lane(self.task, "/tmp/repo")
+        self.addCleanup(lanes.release, self.task)
+        lanes.set_pid(self.task, process.pid, **recorded)
+        return process
+
+    def name_in_the_run(self, pid):
+        """What a session that can write the run's own files could leave there."""
+        state = run.load(self.task)
+        state["orchestrator"] = {"pid": pid, "started_at": run.process_started_at(pid)}
+        run.save(state)
+
+    def test_signal_stops_the_session_the_lane_registry_records(self):
+        process = self.session()
+        self.name_in_the_run(os.getpid())
+        self.assertEqual(server.handle_signal(self.task), {"signalled": process.pid})
+        self.assertEqual(process.wait(timeout=10), -signal.SIGTERM)
+
+    def test_signal_stops_the_session_of_a_run_whose_files_are_broken(self):
+        process = self.session()
+        run.state_path(self.task).write_text("{", encoding="utf-8")
+        log = paths.run_dir(self.task) / "log.jsonl"
+        log.unlink()
+        os.mkfifo(str(log))
+        self.assertEqual(server.handle_signal(self.task), {"signalled": process.pid})
+        self.assertEqual(process.wait(timeout=10), -signal.SIGTERM)
+
+    def test_signal_refuses_a_process_only_the_runs_own_state_names(self):
+        # rule: R-PANEL-SIGTERM-PID
+        other = self.process()
+        self.name_in_the_run(other.pid)
+        with self.assertRaises(PplError) as ctx:
+            server.handle_signal(self.task)
+        self.assertIn("no lane", ctx.exception.message)
+        self.assertIsNone(other.poll())
+
     def test_signal_refuses_when_start_time_does_not_match(self):
         # rule: R-PANEL-SIGTERM-PID
-        state = run.load(self.task)
-        state["orchestrator"]["started_at"] = "definitely not the real start time"
-        run.save(state)
+        process = self.session(started="definitely not the real start time")
         with self.assertRaises(PplError) as ctx:
             server.handle_signal(self.task)
         self.assertIn("start time", ctx.exception.message)
+        self.assertIsNone(process.poll())
+
+    def test_signal_refuses_when_no_start_time_was_recorded(self):
+        # rule: R-PANEL-SIGTERM-PID
+        process = self.session(started=None)
+        with self.assertRaises(PplError) as ctx:
+            server.handle_signal(self.task)
+        self.assertIn("ppl lane resume", ctx.exception.message)
+        self.assertIsNone(process.poll())
 
     def test_signal_refuses_when_pid_is_gone(self):
         # rule: R-PANEL-SIGTERM-PID
-        state = run.load(self.task)
-        state["orchestrator"]["pid"] = 999999
-        run.save(state)
-        with self.assertRaises(PplError):
+        process = self.session()
+        process.kill()
+        process.wait()
+        with self.assertRaises(PplError) as ctx:
             server.handle_signal(self.task)
+        self.assertIn("not running", ctx.exception.message)
 
     # --- defect: os.kill in handle_signal was unguarded ---
 
@@ -249,11 +305,9 @@ class TestPanelApi(unittest.TestCase):
         # process as far as the checks are concerned), but the pid does not
         # actually exist by the time os.kill runs, so ProcessLookupError
         # must come back as a PplError, not an unhandled OSError.
-        state = run.load(self.task)
-        state["orchestrator"]["pid"] = 999999
-        run.save(state)
-        started_at = state["orchestrator"]["started_at"]
-        with mock.patch.object(run, "process_started_at", return_value=started_at):
+        self.session()
+        lanes.set_pid(self.task, 999999, started="then")
+        with mock.patch.object(run, "process_started_at", return_value="then"):
             with self.assertRaises(PplError) as ctx:
                 server.handle_signal(self.task)
         self.assertEqual(ctx.exception.code, "EXTERNAL_BLOCKED")
@@ -417,6 +471,100 @@ class TestPanelApi(unittest.TestCase):
         bad_row = [r for r in rows if r["task_id"] == other_task][0]
         self.assertEqual(bad_row["status"], "error")
 
+    # --- defect: a file of one run could hang, drop or break the whole list ---
+
+    def rows(self):
+        """The run list as the page parses it, by task id. A list that does not come back is a
+        failure here, not a test that never ends."""
+        found = []
+        thread = threading.Thread(target=lambda: found.append(json.dumps(server.list_runs())),
+                                  daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertTrue(found, "the run list did not come back")
+        rows = json.loads(found[0], parse_constant=self.fail)
+        by_id = {row["task_id"]: row for row in rows}
+        self.assertEqual(len(by_id), len(rows))
+        return by_id
+
+    def replace(self, name, data=None):
+        path = paths.run_dir(self.bad) / name
+        path.parent.mkdir(exist_ok=True)
+        if path.exists():
+            path.unlink()
+        if data is None:
+            os.mkfifo(str(path))
+        else:
+            path.write_bytes(data)
+
+    def test_no_file_of_one_run_hides_another_run(self):
+        usage = b'{"event": "usage", "agent_id": "a", "role": "r", "models": %s}\n'
+        state = run.state_path(self.task).read_bytes()
+        self.assertIn(b'"usd_max": 0.0', state)
+        for what, name, data, status_shown in (
+                ("a pipe as its log", "log.jsonl", None, "planned"),
+                ("a log that is not UTF-8", "log.jsonl", b"\xff\n", "planned"),
+                ("a usage line with no counts", "log.jsonl", usage % b'{"m": 5}', "planned"),
+                ("a count that is text", "log.jsonl", usage % b'{"m": {"input": "x"}}', "planned"),
+                ("a finding that is no object", "findings/f.json", b"5", "planned"),
+                ("a pipe as its state", "state.json", None, "error"),
+                ("a number JSON does not have", "state.json",
+                 state.replace(b'"usd_max": 0.0', b'"usd_max": NaN'), "error"),
+                ("a number no float holds", "state.json",
+                 state.replace(b'"usd_max": 0.0', b'"usd_max": 1e999'), "error")):
+            self.bad = "DEMO-%d" % next(COUNTER)
+            with self.subTest(what=what):
+                run.init(self.bad, "https://j/bad", "/tmp/repo")
+                data = data and data.replace(self.task.encode(), self.bad.encode())
+                self.replace(name, data)
+                rows = self.rows()
+                self.assertEqual(rows[self.task]["status"], "planned")
+                self.assertEqual(rows[self.task]["needs_you"], "")
+                self.assertEqual(rows[self.bad]["status"], status_shown)
+                self.assertIn("unreadable", rows[self.bad]["needs_you"])
+            for path in sorted(paths.run_dir(self.bad).rglob("*"), reverse=True):
+                path.rmdir() if path.is_dir() else path.unlink()
+            paths.run_dir(self.bad).rmdir()
+
+    def test_a_run_whose_state_names_another_run_is_shown_and_handled_as_itself(self):
+        self.bad = "DEMO-%d" % next(COUNTER)
+        run.init(self.bad, "https://j/bad", "/tmp/repo")
+        self.replace("state.json", run.state_path(self.task).read_bytes())
+        rows = self.rows()
+        self.assertEqual(rows[self.task]["status"], "planned")
+        self.assertEqual(rows[self.bad]["status"], "error")
+        self.assertIn(self.task, rows[self.bad]["needs_you"])
+        before = run.state_path(self.task).read_bytes()
+        with self.assertRaises(PplError):
+            server.handle_control(self.bad, {"command": "stop"})
+        self.assertEqual(run.state_path(self.task).read_bytes(), before)
+        self.assertIsNone(control.read(self.task))
+
+    def test_a_run_whose_state_cannot_be_read_can_be_destroyed_from_the_panel(self):
+        fixtures.bind_lane(self.task, "/tmp/repo")
+        run.state_path(self.task).write_text("{", encoding="utf-8")
+        result = server.handle_control(self.task, {"command": "destroy", "scope": "local"})
+        self.assertEqual(result["result"]["status"], "archived")
+        self.assertNotIn(self.task, self.rows())
+
+    def test_a_long_log_is_read_from_its_end(self):
+        log = paths.run_dir(self.task) / "log.jsonl"
+        lines = ['{"n": %d, "pad": "%s"}' % (number, "x" * 1000) for number in range(3000)]
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertGreater(log.stat().st_size, 2 * server.LOG_CHUNK)
+        result = server.read_log(self.task, 0)
+        self.assertLess(sum(len(line) for line in result["lines"]), server.LOG_CHUNK)
+        self.assertEqual(result["lines"], lines[-len(result["lines"]):])
+        self.assertEqual(result["next_offset"], log.stat().st_size)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write("one more\n")
+        self.assertEqual(server.read_log(self.task, result["next_offset"])["lines"], ["one more"])
+
+    def test_a_pipe_as_the_log_reads_as_no_lines(self):
+        self.bad = self.task
+        self.replace("log.jsonl")
+        self.assertEqual(server.read_log(self.task, 0), {"lines": [], "next_offset": 0})
+
     # --- defect: the archive dir is not a run ---
 
     def test_list_runs_ignores_archive(self):
@@ -430,18 +578,18 @@ class TestPanelApi(unittest.TestCase):
         # rule: R-PANEL-LOOPBACK
         handler = _make_handler(
             "POST", "/api/runs/%s/control" % self.task,
-            headers={"Origin": "http://127.0.0.1:8787",
+            headers={"X-PPL": "", "Origin": "http://127.0.0.1:8787",
                      "Content-Length": "0"})
         handler.do_POST()
         response = handler.wfile.getvalue()
         self.assertIn(b"403", response)
-        self.assertIn(b"BOUNDARY_VIOLATION", response)
+        self.assertIn(b"SESSION_REQUIRED", response)
 
     def test_handler_post_from_a_foreign_origin_is_rejected(self):
         # rule: R-PANEL-LOOPBACK
         handler = _make_handler(
             "POST", "/api/runs/%s/control" % self.task,
-            headers={"X-PPL": "1", "Origin": "https://evil.example",
+            headers={"Origin": "https://evil.example",
                      "Content-Length": "0"})
         handler.do_POST()
         response = handler.wfile.getvalue()
@@ -452,7 +600,7 @@ class TestPanelApi(unittest.TestCase):
         payload = json.dumps({"command": "pause"}).encode("utf-8")
         handler = _make_handler(
             "POST", "/api/runs/%s/control" % self.task,
-            headers={"X-PPL": "1", "Content-Length": str(len(payload))},
+            headers={"Content-Length": str(len(payload))},
             body=payload)
         handler.do_POST()
         response = handler.wfile.getvalue()
@@ -463,7 +611,7 @@ class TestPanelApi(unittest.TestCase):
         payload = b"{not json"
         handler = _make_handler(
             "POST", "/api/runs/%s/control" % self.task,
-            headers={"X-PPL": "1", "Content-Length": str(len(payload))},
+            headers={"Content-Length": str(len(payload))},
             body=payload)
         handler.do_POST()
         response = handler.wfile.getvalue()
@@ -486,7 +634,7 @@ class TestPanelApi(unittest.TestCase):
         payload = json.dumps({"command": "pause"}).encode("utf-8")
         handler = _make_handler(
             "POST", "/api/notruns/%s/control" % self.task,
-            headers={"X-PPL": "1", "Content-Length": str(len(payload))},
+            headers={"Content-Length": str(len(payload))},
             body=payload)
         handler.do_POST()
         response = handler.wfile.getvalue()
@@ -576,8 +724,8 @@ class TestPanelApi(unittest.TestCase):
             self.assertEqual(httpd.server_address[0], "127.0.0.1")
             port = httpd.server_address[1]
             token = session.start(port)
-            request = ("GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
-                       "Cookie: %s=%s\r\n\r\n" % (port, session.COOKIE, token))
+            request = ("GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-PPL: %s\r\n"
+                       "Cookie: %s\r\n\r\n" % (port, token, session.cookie_header().split(";")[0]))
             thread = threading.Thread(target=httpd.serve_forever)
             thread.daemon = True
             thread.start()

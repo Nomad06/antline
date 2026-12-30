@@ -7,7 +7,7 @@ import sys
 
 from . import (__version__, boundary, budget, config, control, doctor, evidence, findings, fsm, gitfacts,
                harness, lane_launch, lanes, lessons, metrics, models, os_sandbox, paths, recover,
-               refusals, review, routing, run, schema, setup, stall, status, store, timing,
+               refusals, review, routing, run, schema, secret_scan, setup, stall, status, store, timing,
                trackers, trail, usage, verdict, watchdog)
 from .errors import PplError, role_output
 from .forges import github_fetch
@@ -557,20 +557,13 @@ def cmd_boundary(args):
     task_id = resolve_task(args)
     control.enforce(task_id)
     bound = load_json_arg(args.file, "boundary")
-    if not bound.get("write"):
-        raise PplError("SCHEMA_INVALID", "write boundary must not be empty")
-    # "**" matches every path in the tree, which makes the done gate's
-    # diff-boundary check (condition 4, R-DONE-DIFF-BOUNDARY) unconditionally
-    # true - and this command can be called AFTER a verdict already passed,
-    # the same shape as the C3 baseline attack: rewrite the criterion the
-    # gate reads, then run the gate (N5, cycle 2 wave B). Refused at the
-    # narrowest point that closes it outright, rather than attempting to
-    # judge every merely-too-wide-but-not-"**" glob.
-    if "**" in bound["write"]:
-        raise PplError("SCHEMA_INVALID",
-                       "write boundary must not include '**' - that matches every path in "
-                       "the tree and makes the done gate's diff-boundary check "
-                       "unconditionally true")
+    # a brief calls its lists allowed_write_paths and forbidden_paths: under that name here a
+    # list would be dropped unread, and the paths it forbids with it
+    unknown = sorted(set(bound) - {"write", "forbid"})
+    if unknown:
+        raise PplError("SCHEMA_INVALID", "a boundary holds write and forbid, not %s"
+                       % ", ".join(unknown))
+    schema.validate_boundary(bound.get("write", []), bound.get("forbid", []), "the")
     store.write_json(paths.run_dir(task_id) / "boundary.json", bound)
     # Reopened N5 ruling, cycle 2 wave F. Wave B decided a boundary change
     # should NOT stale an already-recorded PASS, reasoning that
@@ -662,6 +655,9 @@ def cmd_baseline(args):
     # a base_sha git rejects must not leave baseline.json on disk with the state
     # left unsaved.
     head = gitfacts.head_sha(state["repo"])
+    # Recorded as the whole commit id, never as typed: HEAD or the branch's own name would
+    # follow the work commits and empty the diff exactly as a late baseline does.
+    base_sha = gitfacts.commit_id(state["repo"], base_sha, "base_sha")
     # A commit is its own ancestor, so base_sha == head is accepted here on
     # purpose now - see the stage check above for why that is safe.
     if not gitfacts.is_ancestor(state["repo"], base_sha, head):
@@ -670,7 +666,7 @@ def cmd_baseline(args):
                        "the work it is supposed to precede would empty the done-gate's diff."
                        % (base_sha, head))
     branch = gitfacts.branch(state["repo"])
-    store.write_json(paths.run_dir(task_id) / "baseline.json", doc)
+    store.write_json(paths.run_dir(task_id) / "baseline.json", dict(doc, base_sha=base_sha))
     state["base_sha"] = base_sha
     state["branch"] = branch
     # E2, cycle 2 wave E: next_safe_action is restamped by stage_enter,
@@ -813,7 +809,11 @@ def cmd_escalate(args):
 def cmd_budget(args):
     task_id = resolve_task(args)
     control.enforce(task_id)
-    state = budget.spend(task_id, args.kind, args.amount)
+    amount = args.amount
+    if args.kind != "usd" and float(amount).is_integer():
+        # dispatches and retries are counted whole
+        amount = int(amount)
+    state = budget.spend(task_id, args.kind, amount)
     print("%s used: %s" % (args.kind, state["budgets"][budget.KINDS[args.kind][0]]))
     return 0
 
@@ -1480,12 +1480,25 @@ def cmd_apply_patch(args):
                        % boundary.unknown_patterns_reason(task_id))
     state = run.load(task_id)
     bound = store.read_json(paths.run_dir(task_id) / "boundary.json", {"write": [], "forbid": []})
-    with open(args.diff, "r", encoding="utf-8") as handle:
+    # git ends a line at \n alone, so a carriage return stays part of the name it is in
+    with open(args.diff, "r", encoding="utf-8", errors="replace", newline="") as handle:
         diff_text = handle.read()
     boundary.check_diff(args.role, diff_text, bound, patterns)
     gitfacts.apply_patch(state["repo"], args.diff)
     print("patch applied within boundary")
     return 0
+
+
+def cmd_secret_scan(args):
+    """The secret-scan gate: exit 0 when nothing was found, 1 when something was, and 2, like any
+    refused command, when the run's commits could not be read [R-SECRET-SCAN-EVERY-COMMIT]."""
+    state = run.load(resolve_task(args))
+    commits, problems = secret_scan.scan(state["repo"], state.get("base_sha"), args.sha)
+    for problem in problems:
+        print(problem)
+    print("%d problem%s in %d commit%s" % (len(problems), "" if len(problems) == 1 else "s",
+                                           commits, "" if commits == 1 else "s"))
+    return 1 if problems else 0
 
 
 COMMANDS = {
@@ -1501,7 +1514,7 @@ COMMANDS = {
     "mr": cmd_mr, "merge": cmd_merge, "review": cmd_review, "doctor": cmd_doctor,
     "watchdog": cmd_watchdog, "metrics": cmd_metrics, "timing": cmd_timing, "label": cmd_label,
     "setup": cmd_setup, "tracker": cmd_tracker, "trail": cmd_trail, "lessons": cmd_lessons,
-    "lane": cmd_lane,
+    "lane": cmd_lane, "secret-scan": cmd_secret_scan,
 }
 
 
@@ -1779,6 +1792,10 @@ def build_parser():
     p.add_argument("--generation", type=int)
     p.add_argument("--task")
 
+    p = sub.add_parser("secret-scan")
+    p.add_argument("--sha", required=True)
+    p.add_argument("--task")
+
     p = sub.add_parser("doctor")
     p.add_argument("--task")
     p.add_argument("--forge", action="store_true")
@@ -1843,8 +1860,6 @@ def main(argv=None):
         args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
-    if args.command == "budget":
-        args.amount = int(args.amount) if args.kind != "usd" else float(args.amount)
     try:
         code = COMMANDS[args.command](args)
     except PplError as err:

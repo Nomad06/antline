@@ -160,9 +160,10 @@ These are your own discipline first, and a cage second - the cage half only ever
 regardless of what `ppl doctor` says; the marked ones are also backed by a hook when it is
 armed, which catches an accident, not a determined attempt to route around this list.
 
-- Do not resolve a <!-- include: vocab/noun --> thread, approve, or merge - when the hook is
-  armed, the forge's matching tools are denied outright [R-MCP-RESOLVE-THREAD]
-  [R-MCP-APPROVE-MR] [R-MCP-MERGE-MR]; when it is not, this is discipline only.
+- Do not resolve a <!-- include: vocab/noun --> thread, approve, merge, or push to the default
+  branch - when the hook is armed, the forge's matching tools and that push are denied
+  [R-MCP-RESOLVE-THREAD] [R-MCP-APPROVE-MR] [R-MCP-MERGE-MR] [R-PUSH-DEFAULT-BRANCH]; when it
+  is not, this is discipline only.
 - Do not write to the tracker before the merge is observed and recorded with
   `ppl merge observed`, and do not write outside stage `merge_watch` - see
   `references/stage-8-after-merge.md` for exactly when this is hook-backed and when it is not.

@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -88,6 +89,36 @@ class TestStore(unittest.TestCase):
         with mock.patch.object(store.json, "loads", loads):
             events = store.read_log_at(directory)
         self.assertEqual(events, [{"event": "a"}, {"event": "b"}])
+
+    def test_a_log_no_reader_can_use_is_refused_and_never_waited_for(self):
+        directory = paths.home() / "odd-log"
+        directory.mkdir()
+        log = directory / "log.jsonl"
+        self.assertEqual(store.read_log_at(directory), [])
+        log.write_bytes(b'{"event": "a"}\n\xff\n')
+        self.refuses_log(directory, "not UTF-8")
+        log.unlink()
+        os.mkfifo(str(log))
+        self.refuses_log(directory, "not a regular file")
+        log.unlink()
+        log.write_bytes(b"")
+        os.truncate(str(log), store.LOG_READ_LIMIT + 1)
+        self.refuses_log(directory, "over the")
+
+    def refuses_log(self, directory, text):
+        found = []
+
+        def read():
+            try:
+                store.read_log_at(directory)
+            except Exception as exc:
+                found.append(exc)
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertEqual([getattr(exc, "code", type(exc).__name__) for exc in found],
+                         ["SCHEMA_INVALID"])
+        self.assertIn(text, found[0].message)
 
     def test_write_json_accepts_a_str_path(self):
         target = str(paths.home() / "z.json")

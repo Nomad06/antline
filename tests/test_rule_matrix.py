@@ -896,6 +896,7 @@ class TestTheRuleMatrix(PplHomeTestCase):
             "mcp__GitLab-MCP__resolve_merge_request_thread": "R-MCP-RESOLVE-THREAD",
             "mcp__GitLab-MCP__approve_merge_request": "R-MCP-APPROVE-MR",
             "mcp__GitLab-MCP__merge_merge_request": "R-MCP-MERGE-MR",
+            "mcp__GitLab-MCP__accept_merge_request": "R-MCP-MERGE-MR",
             "mcp__github__merge_pull_request": "R-MCP-MERGE-MR",
             "mcp__github__create_and_submit_pull_request_review": "R-MCP-APPROVE-MR",
             "mcp__github__submit_pending_pull_request_review": "R-MCP-APPROVE-MR",

@@ -37,7 +37,9 @@ anything the verifier claims, since it holds no lease. `ppl findings add` decide
 from the real base-to-candidate diff, never from what is asked of it: a finding whose
 `--affected-path` is inside the candidate's own diff is `own_diff` (fixed now, as REWORK
 below); a finding whose path the candidate never touched is `foreign` (batch-escalated to
-`--owner` and does not block this task) [R-FINDINGS-TRACK-DERIVED]. A verdict document
+`--owner` and does not block this task) [R-FINDINGS-TRACK-DERIVED]. The path is the file alone,
+as `git ls-files` prints it, and one that names no file, such as `src/a.py:12`, is refused
+[R-FINDINGS-TRACK-DERIVED]. A verdict document
 whose `findings` array is not empty is refused when recorded
 [R-FINDINGS-VERDICT-FIELD-RETIRED] - record the findings first.
 

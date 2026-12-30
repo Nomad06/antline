@@ -1,6 +1,7 @@
 """config.toml: per-machine settings in the data root. It records the Claude Code binary, the
 default harness, the limits and the `ppl setup` bookkeeping in [setup]."""
 import math
+import os
 import shutil
 import tomllib
 
@@ -255,7 +256,10 @@ def update(section, values):
 
 
 def save(doc):
-    from . import tomlout
-    text = tomlout.dumps(doc)
-    paths.config_file().parent.mkdir(parents=True, exist_ok=True)
-    paths.config_file().write_text(text, encoding="utf-8")
+    """Write config.toml by its own lines, so the comments that explain its settings stay, and
+    in one step, so a write that fails leaves the file as it was."""
+    from . import store, tomlout
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    # through a link, which may keep the owner's file in another directory
+    store.write_text(os.path.realpath(path), tomlout.edited(text, doc))

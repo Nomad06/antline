@@ -1,4 +1,14 @@
-const WRITE_HEADERS = { "Content-Type": "application/json", "X-PPL": "1" };
+// The token enter.js kept, read again for every request: a page left open while ppl serve was
+// started again goes on once its new link was opened in any tab.
+function headers(method) {
+  let token = "";
+  try {
+    token = window.localStorage.getItem("ppl-token") || "";
+  } catch (e) {
+    token = "";
+  }
+  return Object.assign({ "X-PPL": token }, method === "GET" ? {} : { "Content-Type": "application/json" });
+}
 
 export class ApiError extends Error {
   constructor(status, payload) {
@@ -9,7 +19,7 @@ export class ApiError extends Error {
 }
 
 async function request(method, path, body) {
-  const options = { method, credentials: "same-origin", headers: method === "GET" ? {} : WRITE_HEADERS };
+  const options = { method, credentials: "same-origin", headers: headers(method) };
   if (body !== undefined) {
     options.body = JSON.stringify(body);
   }

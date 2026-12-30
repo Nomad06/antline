@@ -255,6 +255,9 @@ class TestStatus(unittest.TestCase):
         run.init("DEMO-421", "u", "/tmp/repo")
         control.set_command("DEMO-421", "pause")
         self.assertIn("PAUSED", status.card("DEMO-421"))
+        self.assertIn("run is paused from the panel", status.card("DEMO-421"))
+        control.set_command("DEMO-421", "destroy", scope="local")
+        self.assertIn("run is destroyed from the panel", status.card("DEMO-421"))
 
     def test_card_renders_without_raising_on_invalid_control_file(self):
         run.init("DEMO-422", "u", "/tmp/repo")
@@ -302,6 +305,11 @@ class TestStatusUsage(unittest.TestCase):
                 if row.startswith("Tokens:")]
         self.assertEqual(line, ["Tokens:   code-worker 412k, verifier 198k, "
                                 "orchestrator 1.2M (out 142k)"])
+
+    def test_the_card_shows_a_count_no_float_holds_as_unknown(self):
+        run.init("USG-4301", "u", "/tmp/repo")
+        self._usage("USG-4301", "ppl-verifier", "a1", "claude-x", input=10 ** 400, output=5)
+        self.assertIn("Tokens:   verifier ? (out 5)", status.card("USG-4301"))
 
     def test_the_card_says_none_recorded_without_usage(self):
         run.init("USG-431", "u", "/tmp/repo")

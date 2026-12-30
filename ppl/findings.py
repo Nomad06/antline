@@ -33,6 +33,8 @@ The finding is still genuinely removed (this is a delete, not a soft mark),
 but the reason is written to the durable log first, so a finding does not
 just vanish without a trace of why.
 """
+import os
+import posixpath
 import re
 import uuid
 
@@ -78,7 +80,9 @@ def _validate_sha(sha):
                        "affected_sha %r is invalid: no `/`, `..`, or leading `.`" % sha)
 
 
-def _validate_path(path):
+def _named_path(path):
+    """The path as gitfacts.changed_paths lists it, whatever way it was written: `./src//a.py`
+    is src/a.py."""
     if not path or not isinstance(path, str):
         raise PplError("SCHEMA_INVALID", "affected_path must be a non-empty string")
     if path.startswith("/"):
@@ -86,6 +90,7 @@ def _validate_path(path):
     if ".." in path.split("/"):
         raise PplError("SCHEMA_INVALID",
                        "affected_path contains a traversal sequence (..): %s" % path)
+    return os.fsencode(posixpath.normpath(path)).decode("utf-8", "replace")
 
 
 def _derive_track(repo, base_sha, affected_sha, affected_path):
@@ -94,9 +99,26 @@ def _derive_track(repo, base_sha, affected_sha, affected_path):
 
     Never accepts a caller-supplied track - see this module's docstring for
     why that would reopen exactly the hole two-track routing exists to close.
+    A path that is in neither the diff nor the candidate gets no answer: a
+    misspelled one (`src/a.py:12`) would be foreign, and the defect of the
+    change it stands for would gate nothing.
     """
-    changed = gitfacts.changed_paths(repo, base_sha, affected_sha)
-    return TRACK_OWN_DIFF if affected_path in changed else TRACK_FOREIGN
+    if affected_path in gitfacts.changed_paths(repo, base_sha, affected_sha):
+        return TRACK_OWN_DIFF
+    if gitfacts.has_file(repo, affected_sha, affected_path):
+        return TRACK_FOREIGN
+    with role_output():
+        raise PplError("SCHEMA_INVALID",
+                       "affected_path %r names no file of commit %s and none the change removes. "
+                       "Give the file alone, as git ls-files prints it: a line number belongs in "
+                       "the evidence, and for a file that is missing name the changed file that "
+                       "needs it" % (affected_path, affected_sha))
+
+
+def _changed_since(repo, record, head):
+    """Whether the finding's file differs between its affected_sha and `head`, the proof that
+    closing it as fixed rests on [R-FINDINGS-FIXED-REQUIRES-PROOF]."""
+    return record["affected_path"] in gitfacts.changed_paths(repo, record["affected_sha"], head)
 
 
 def add(task_id, severity, evidence, affected_sha, affected_path, owner=None, fix_link=None):
@@ -110,7 +132,7 @@ def add(task_id, severity, evidence, affected_sha, affected_path, owner=None, fi
         _validate_severity(severity)
         _validate_evidence(evidence)
         _validate_sha(affected_sha)
-        _validate_path(affected_path)
+        affected_path = _named_path(affected_path)
     state = run.load(task_id)
     if not state.get("base_sha"):
         raise PplError("SCHEMA_INVALID",
@@ -215,8 +237,7 @@ def set_status(task_id, finding_id, status, fix_link=None, by=None):
                            "closing a finding as fixed requires --fix-link, for the human trail")
         state = run.load(task_id)
         fixed_at_sha = gitfacts.head_sha(state["repo"])
-        changed = gitfacts.changed_paths(state["repo"], record["affected_sha"], fixed_at_sha)
-        if record["affected_path"] not in changed:
+        if not _changed_since(state["repo"], record, fixed_at_sha):
             raise PplError("SCHEMA_INVALID",
                            "closing %s as fixed requires a commit between %s and head %s that "
                            "touches %s - the file the defect lives in has not been touched, so "
@@ -251,9 +272,11 @@ def delete(task_id, finding_id, reason, by=None):
     return {"finding_id": finding_id, "deleted": True, "reason": reason}
 
 
-def open_blocking_on_own_diff(task_id):
+def open_blocking_on_own_diff(task_id, head):
     """Findings that gate `ppl transition done` (R-DONE-OPEN-FINDING):
-    `blocking` severity, not `fixed`, on the `own_diff` track.
+    `blocking` severity, on the `own_diff` track, and not `fixed` in the
+    commit `head`. The proof of a fix is taken again here, against `head`: a
+    reset or a revert can take the fix away after the finding was closed.
 
     Round 1 review (C1): this used to also require `affected_sha ==
     head_sha`, applying the same-SHA rule that governs ATTESTATIONS
@@ -270,6 +293,10 @@ def open_blocking_on_own_diff(task_id):
     escalating it to its owner, not stalling this task on someone else's
     code, is the entire point of the second track.
     """
-    return [f for f in _load_all(task_id)
-            if f.get("track") == TRACK_OWN_DIFF and f.get("severity") == "blocking"
-            and f.get("status") != "fixed"]
+    gating = [f for f in _load_all(task_id)
+              if f.get("track") == TRACK_OWN_DIFF and f.get("severity") == "blocking"]
+    if not gating:
+        return []
+    repo = run.load(task_id)["repo"]
+    return [f for f in gating
+            if f.get("status") != "fixed" or not _changed_since(repo, f, head)]

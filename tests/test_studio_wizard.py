@@ -12,8 +12,8 @@ os.environ["PPL_HOME"] = tmphome.mkdtemp(prefix="pplhome-")
 os.environ["PPL_CLAUDE_HOME"] = tmphome.mkdtemp(prefix="pplclaudehome-")
 import fixtures
 import panel_client
-from ppl import config, harness, os_sandbox, paths, setup
-from ppl.studio import wizard
+from ppl import config, harness, os_sandbox, paths, routing, setup
+from ppl.studio import files, wizard
 
 
 def ok_probe(model, binary="claude", env=None):
@@ -52,9 +52,9 @@ class WizardTestCase(panel_client.StudioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_step(self, step, answers=None):
+    def run_step(self, step, answers=None, **more):
         status, payload, _ = panel_client.call("POST", "/api/setup/" + step,
-                                               body={"answers": answers or {}})
+                                               body=dict({"answers": answers or {}}, **more))
         self.assertEqual(status, 200, payload)
         return self.wait(payload)
 
@@ -104,6 +104,58 @@ class TestWizardApi(WizardTestCase):
         self.assertEqual(job["state"], "done")
         self.assertEqual(job["result"]["failed"], ["models"])
         self.assertIn("probe failed", job["result"]["reasons"]["models"])
+
+    def edit_routing(self, old, new):
+        path = paths.machine_routing_file()
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_a_model_from_a_page_older_than_routing_toml_is_refused_and_writes_nothing(self):
+        # rule: R-STUDIO-CHANGED-ON-DISK
+        self.run_step("paths")
+        loaded = files.read("routing")
+        model = routing.tiers(routing.load(unfilled=True))["good"]["model"]
+        self.edit_routing('"%s"' % model, '"edited-in-a-terminal"')
+        newer = files.read("routing")
+        job = self.run_step("models", {"verify": "yes", "tier.heavy": "typed", "tier.good": model},
+                            hash=loaded["hash"])
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["error"]["error_code"], "CHANGED_ON_DISK")
+        self.assertEqual(files.read("routing"), newer)
+
+    def test_a_model_with_no_word_on_what_the_page_loaded_is_refused(self):
+        # rule: R-STUDIO-CHANGED-ON-DISK
+        self.run_step("paths")
+        before = files.read("routing")
+        for more in ({}, {"hash": None}, {"hash": 5}):
+            with self.subTest(more=more):
+                status, payload, _ = panel_client.call(
+                    "POST", "/api/setup/models", body=dict({"answers": {"tier.heavy": "x"}}, **more))
+                self.assertEqual((status, payload["error_code"]), (400, "SCHEMA_INVALID"))
+        self.assertEqual(files.read("routing"), before)
+
+    def test_a_model_from_the_current_page_is_saved_and_the_replaced_file_kept(self):
+        self.run_step("paths")
+        loaded = files.read("routing")
+        with mock.patch.object(wizard, "PROBE", bad_probe):
+            job = self.run_step("models", {"verify": "yes", "tier.heavy": "typed"},
+                                hash=loaded["hash"])
+        self.assertEqual(job["result"]["failed"], ["models"])
+        self.assertEqual(routing.tiers(routing.load(unfilled=True))["heavy"]["model"], "typed")
+        kept = files.versions("routing")
+        self.assertEqual([files.version_text("routing", item["version"]) for item in kept],
+                         [loaded["text"]])
+        old, new = loaded["text"].splitlines(), files.read("routing")["text"].splitlines()
+        self.assertEqual([line for line in old if line not in new],
+                         [line for line in old if line.startswith("heavy ")])
+
+    def test_verifying_alone_takes_routing_toml_as_it_is(self):
+        self.run_step("paths")
+        self.edit_routing("# Single source of truth", "# mine\n# Single source of truth")
+        before = files.read("routing")
+        self.assertEqual(self.run_step("models", {"verify": "yes"})["result"]["done"], ["models"])
+        self.assertEqual(files.read("routing"), before)
 
     def test_a_step_that_raises_fails_the_job_with_the_envelope(self):
         job = self.run_step("claude", {"claude_binary": " "})

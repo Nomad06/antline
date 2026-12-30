@@ -217,6 +217,41 @@ class TestDispatchLeak(unittest.TestCase):
         self.assertIn("BOUNDARY_VIOLATION", reason)
         self.assertIn("could not be checked", reason)
 
+    def test_a_dispatch_against_a_base_that_moves_is_denied(self):
+        # rule: R-TEST-WORKER-DISPATCH-LEAK
+        # HEAD holds the committed implementation already, so nothing would count as added
+        self.commit_implementation()
+        state = run.load(self.task)
+        state["base_sha"] = "HEAD"
+        run.save(state)
+        reason = self.reason(self.decide(dispatch(BODY_ONE + "\n" + BODY_TWO)))
+        self.assertIn("BOUNDARY_VIOLATION", reason)
+        self.assertIn("could not be checked", reason)
+
+    def test_a_diff_prefix_setting_does_not_hide_added_lines(self):
+        # rule: R-TEST-WORKER-DISPATCH-LEAK
+        # both are ordinary settings in a user's own git config
+        self.commit_implementation()
+        for key in ("diff.noprefix", "diff.mnemonicPrefix"):
+            with self.subTest(key=key):
+                git(self.repo, "config", key, "true")
+                reason = self.reason(self.decide(dispatch(BODY_ONE + "\n" + BODY_TWO)))
+                self.assertIn("BOUNDARY_VIOLATION", reason)
+                self.assertIn("PriceCalculator.java", reason)
+                git(self.repo, "config", "--unset", key)
+
+    def test_a_control_character_does_not_hide_the_added_lines_after_it(self):
+        # rule: R-TEST-WORKER-DISPATCH-LEAK
+        # git ends a line at a newline alone, and Python's text tools end one at these too
+        for mark in ("\r", "\x0c", "\x1c", "\u2028"):
+            with self.subTest(mark=mark):
+                write(self.repo, MAIN, "class P {\n  // a%sb\n    %s\n    %s\n}\n"
+                      % (mark, BODY_ONE, BODY_TWO))
+                git(self.repo, "add", "-A")
+                git(self.repo, "commit", "-q", "--allow-empty", "-m", "impl")
+                self.assertIn("BOUNDARY_VIOLATION", self.reason(self.decide(
+                    dispatch(BODY_ONE + "\n" + BODY_TWO))))
+
     def test_a_dispatch_against_unreadable_state_is_denied(self):
         # rule: R-TEST-WORKER-DISPATCH-LEAK
         run.state_path(self.task).write_text("{not json", encoding="utf-8")

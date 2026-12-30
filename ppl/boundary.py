@@ -21,6 +21,7 @@ ROLE_RULES = {
 
 
 def glob_to_regex(pattern):
+    """A name may hold a line break, so `**` crosses one and the end is the end of the name."""
     out = ["^"]
     i = 0
     while i < len(pattern):
@@ -40,8 +41,8 @@ def glob_to_regex(pattern):
         else:
             out.append(re.escape(char))
             i += 1
-    out.append("$")
-    return re.compile("".join(out))
+    out.append(r"\Z")
+    return re.compile("".join(out), re.DOTALL)
 
 
 def glob_match(path, pattern):
@@ -205,17 +206,51 @@ def check_path(role, path, bound, patterns):
                        "%s is outside the write boundary for %s" % (path, role))
 
 
+_MOVE_LINES = ("rename from ", "rename to ", "copy from ", "copy to ")
+
+
+def _unread_patch(line, targets=()):
+    beside = " (its --- and +++ lines name %s)" % ", ".join(map(repr, targets)) if targets else ""
+    return PplError("BOUNDARY_VIOLATION",
+                    "the patch line %r%s does not name its file the way `git diff` does for a "
+                    "text change, so the path git would apply it to cannot be judged. Write the "
+                    "patch with `git diff --no-renames`, and make a mode change, a binary file or "
+                    "an empty file outside the patch [R-APPLY-PATCH-BOUNDARY]" % (line, beside))
+
+
 def diff_paths(diff_text):
-    found = []
-    for line in diff_text.splitlines():
-        if line.startswith("+++ ") or line.startswith("--- "):
-            target = line[4:].strip()
+    """The repo-relative paths a patch names, read off its --- and +++ lines (a/ or b/, the name,
+    then nothing or a tab and a date) and its rename and copy lines. Refuses BOUNDARY_VIOLATION
+    what git would apply to a path those lines do not show: a name in quotes, another first
+    component (git drops any), a date with no tab, and a section whose `diff --git` line names
+    other files than its first --- and +++ do, as a mode change, a binary or an empty file with
+    no such lines does."""
+    found, sections = [], []
+
+    def add(name, line):
+        if name.startswith('"'):
+            raise _unread_patch(line)
+        if name not in found:
+            found.append(name)
+
+    for line in diff_text.split("\n"):
+        if line.startswith("diff --git "):
+            sections.append((line, []))
+        elif line.startswith(_MOVE_LINES):
+            add(line.split(" ", 2)[2], line)
+        elif line.startswith(("--- ", "+++ ")):
+            target, tab, _ = line[4:].partition("\t")
+            if sections:
+                sections[-1][1].append(target)
             if target == "/dev/null":
                 continue
-            if target.startswith("a/") or target.startswith("b/"):
-                target = target[2:]
-            if target not in found:
-                found.append(target)
+            if target[:2] not in ("a/", "b/") or (" " in target and not tab):
+                raise _unread_patch(line)
+            add(target[2:], line)
+    for header, targets in sections:
+        names = [target[2:] for target in targets[:2] if target != "/dev/null"]
+        if not names or header != "diff --git a/%s b/%s" % (names[0], names[-1]):
+            raise _unread_patch(header, targets[:2])
     return found
 
 

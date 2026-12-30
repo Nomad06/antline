@@ -23,7 +23,8 @@ Alongside the verdict, EMIT a separate `findings` array in your report - do not 
 `ppl findings add` yourself, you have no shell. Each entry: severity
 (blocking|important|minor), evidence (what breaks, where the proof is, why the existing
 tests miss it), affected_sha (the candidate_sha), affected_path (the file the defect lives
-in), and owner when you can name one for code the candidate never touched. The orchestrator
+in, as `git ls-files` prints it: no line number, which belongs in evidence, because a path that
+names no file is refused), and owner when you can name one for code the candidate never touched. The orchestrator
 reads this array and runs `ppl findings add` once per entry, with its own `--generation`
 (never yours - you hold no lease). `ppl findings add` decides for itself, from the real git
 diff, whether `affected_path` is inside the candidate's own changes or in old/foreign code -

@@ -289,10 +289,17 @@ def done_blockers(task_id, head_sha, changed_paths):
     # ppl/findings.py:open_blocking_on_own_diff). A foreign-track finding
     # never blocks here - it was batch-escalated to its own owner precisely
     # so it does not stall this task.
-    open_blocking = findings.open_blocking_on_own_diff(task_id)
+    open_blocking = findings.open_blocking_on_own_diff(task_id, head_sha)
     if open_blocking:
         reasons.append("verdict carries an unresolved blocking finding: %s"
                        % ", ".join(f["finding_id"] for f in open_blocking))
+    for finding in open_blocking:
+        if finding.get("status") == "fixed":
+            reasons.append("finding %s was recorded as fixed on %s, but on %s its file %s is "
+                           "what it was when the defect was found, so the fix is gone "
+                           "[R-FINDINGS-FIXED-REQUIRES-PROOF]"
+                           % (finding["finding_id"], finding.get("fixed_at_sha"), head_sha,
+                              finding["affected_path"]))
 
     # budget.spend refuses any proposed spend that would exceed the cap, so
     # retry_used can only ever reach exactly retry_max through a real path,

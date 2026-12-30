@@ -1,6 +1,6 @@
 """Drive the panel's Handler in-process, the way tests/test_panel_api.py
-always has, with the session cookie, Host and JSON headers a browser on the
-studio sends. No socket is bound and no server is left running."""
+always has, with the session cookie, Host, token and JSON headers a browser on
+the studio sends. No socket is bound and no server is left running."""
 import http.client
 import io
 import json
@@ -51,15 +51,19 @@ def ensure_session():
     return session.token()
 
 
-def session_headers():
+def page_headers():
+    """What a browser sends for a page or a file of the studio: the cookie, no token."""
     ensure_session()
-    return {"Cookie": "%s=%s" % (session.COOKIE, session.token()), "Host": HOST}
+    return {"Cookie": session.cookie_header().split(";")[0], "Host": HOST}
+
+
+def session_headers():
+    """What the studio's pages send with a request for data: the token too."""
+    return dict(page_headers(), **{"X-PPL": session.token()})
 
 
 def write_headers():
-    headers = session_headers()
-    headers.update({"Content-Type": "application/json", "X-PPL": "1"})
-    return headers
+    return dict(session_headers(), **{"Content-Type": "application/json"})
 
 
 def _message(*layers):

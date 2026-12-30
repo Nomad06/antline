@@ -242,6 +242,12 @@ AGENT_TOOLS = ("Agent", "Task")
 # GitHub is denied here [R-WEBFETCH-GITHUB-NO-ROLE].
 FETCH_TOOLS = ("WebFetch",)
 
+# The tools that hand their `command` to a shell. Monitor runs it in the background and
+# reports its output, PowerShell runs it in another shell. _judge reads either as the Bash
+# call with the same command, so no check below has to know the other names
+# [R-GUARD-SHELL-TOOLS].
+SHELL_TOOLS = ("Bash", "Monitor", "PowerShell")
+
 # Every tool name this cage acts on. `ppl doctor` judges the registered PreToolUse
 # matcher against this list: a name the matcher never passes to the hook is a denial
 # that cannot fire, however correct the code behind it reads [R-GUARD-MATCHER]. The
@@ -249,7 +255,8 @@ FETCH_TOOLS = ("WebFetch",)
 # list is what an operator who insists on an explicit matcher is held to - a recipe
 # that leaves out a live tracker prefix or READ_TOOLS leaves those denials dead.
 GUARDED_TOOL_NAMES = (
-    ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
+    ("Edit", "Write", "MultiEdit", "NotebookEdit")
+    + SHELL_TOOLS
     + tuple(DENIED_TOOLS)
     + JIRA_WRITE_TOOLS
     # The first numbered duplicate of every default prefix, per operation - the shape
@@ -429,7 +436,8 @@ _GIT_PLUMBING_WRITERS = frozenset({"update-index", "update-ref", "checkout-index
                                    "merge-file", "write-tree", "commit-tree", "mktree",
                                    "pack-refs", "prune-packed", "unpack-objects"})
 BASH_WRITE_SHAPES = re.compile(
-    r">>?|\btee\b|\bsed\b[^\n]*-i\b|\bcp\b|\bmv\b|\bdd\b[^\n]*\bof=|\brm\b"
+    r">>?|\btee\b|\bsed\b[^\n]*(?:-i\b|\s-(?:-i|[A-Za-z]*[iI]))|\bcp\b|\bmv\b"
+    r"|\bdd\b[^\n]*\bof=|\brm\b"
     r"|\btouch\b|\btruncate\b|\bln\b|\binstall\b|\brsync\b|\bpatch\b"
     r"|\bgit\b[^\n]*\b(?!(?:" + "|".join(re.escape(word) for word in _GIT_READ_ONLY_WORDS)
     + r")(?![\w-]))(?:rm|mv|checkout|switch|restore|apply|merge|rebase|cherry-pick"
@@ -585,10 +593,9 @@ def read_target_path(tool_input, payload):
 # A shell separator between simple commands. Deliberately does not include a
 # bare "&" (backgrounding): "2>&1", an ordinary and necessary part of the
 # gates recipe's own redirect idiom, contains a lone "&" that a separator set
-# including it would cut in half. Nothing in the allowed shapes below ends in
-# a bare "&", so a segment that does simply fails to match any of them and
-# denies like any other unrecognised shape - no special handling needed.
-# The `|` of a `>|` clobber redirect is not a pipe.
+# including it would cut in half. No allowed shape needs a bare "&", so the
+# two allowlists refuse one outright, see _backgrounds. The `|` of a `>|`
+# clobber redirect is not a pipe.
 _SEGMENT_SEPARATOR_RE = re.compile(r"(;|\n|&&|\|\||(?<!>)\|)")
 
 
@@ -677,6 +684,17 @@ def _resolve_path_against_cwd(raw_path, cwd):
     if not cwd:
         return None
     return os.path.normpath(os.path.join(cwd, raw_path))
+
+
+def _landings(raw, cwd):
+    """Every absolute path a command given `raw` in `cwd` may write, or () when it cannot be
+    pinned down: `..` collapsed in the text, and, when that lies elsewhere, taken after the
+    link before it, as the kernel does."""
+    resolved = _resolve_path_against_cwd(raw, cwd)
+    if resolved is None or ".." not in raw.split("/"):
+        return () if resolved is None else (resolved,)
+    followed = os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(raw)))
+    return (resolved,) if followed == os.path.realpath(resolved) else (resolved, followed)
 
 
 # Glob characters. A segment holding one that starts with `.` or `[` can expand
@@ -1056,6 +1074,8 @@ def review_responder_bash_denied(command, task_id):
             return True
         if any(marker in command for marker in _SUBSTITUTION_MARKERS):
             return True
+        if _backgrounds(command):
+            return True
         adapter, _ = forge_from_snapshot(task_id)
         rows = adapter.bash_shapes("ppl-review-responder") if adapter else []
         shapes = ShapeMatcher.from_rows(rows)
@@ -1078,13 +1098,23 @@ def review_responder_bash_denied(command, task_id):
 # --- Shape 2: echo, which the recipe's own exit-code idiom depends on
 # ("echo $? redirected to a file", already split into its own segment above
 # by the leading separator). echo never reads a file by itself - it prints
-# its own arguments - so any invocation of it is allowed rather than only
-# the exact rc-idiom shape. The substitution guard above already denies the
-# ways echo's arguments could run another command (`echo $(cat main.java)`,
-# `echo <(cat main.java)`). ---
+# its own arguments - so any words are allowed that the shell leaves as they
+# are, and `$?` with them. One it rewrites is not: zsh runs the command inside
+# `=( )` and inside a glob's `(e:...:)` qualifier, neither of which is a
+# marker above. ---
 
-def _echo_allowed(tokens):
-    return bool(tokens) and tokens[0] == "echo"
+def _word_problem(segment, tokens, words):
+    """(word, reason) for the first of `words` after the verb that the shell would rewrite,
+    else None: a glob, a brace, a group or a ~ counts only unquoted, a $ even quoted. `tokens`
+    are the segment's own, redirects included, and `words` a prefix of them."""
+    masks = _word_masks(segment, len(tokens))
+    if masks is None:
+        return segment, "uses quoting the guard cannot follow"
+    for token, mask in list(zip(words, masks))[1:]:
+        problem = _word_expansion_problem(token.replace("$?", ""), mask.replace("$?", ""))
+        if problem:
+            return token, "uses shell expansion the guard cannot resolve (%s)" % problem
+    return None
 
 
 # --- Shape 3: the repo commands the role genuinely needs - git status,
@@ -1095,7 +1125,8 @@ def _echo_allowed(tokens):
 
 _GIT_STATUS_FLAGS = frozenset({"-s", "--short", "-b", "--branch", "--porcelain"})
 _GIT_COMMIT_FLAGS_VALUE = frozenset({"-m"})
-_GIT_COMMIT_FLAGS_NO_VALUE = frozenset({"-q", "-a", "--no-verify"})
+# Not -a: it commits every tracked change, and the role stages test paths only.
+_GIT_COMMIT_FLAGS_NO_VALUE = frozenset({"-q", "--no-verify"})
 
 
 def _git_status_allowed(tokens):
@@ -1126,10 +1157,6 @@ def _git_add_allowed(tokens, state, cwd, patterns):
     if len(tokens) < 3 or tokens[0] != "git" or tokens[1] != "add":
         return False
     return all(_path_is_provably_test_scoped(t, state, cwd, patterns) for t in tokens[2:])
-
-
-def _ls_allowed(tokens):
-    return bool(tokens) and tokens[0] == "ls"
 
 
 # --- Shape 4: reading test sources - the same verbs the earlier blocklist
@@ -1314,20 +1341,18 @@ def _segment_allowed(segment, state, cwd, preceded_by_pipe, shapes, patterns):
     tokens = _shlex_tokens(segment)
     if tokens is None or not tokens:
         return False
-    if _echo_allowed(tokens):
-        return True
     body = _strip_trailing_redirect(tokens)
     if shapes.allows(body):
         return True
     if _git_status_allowed(body):
         return True
+    if _segment_problem(segment, tokens, body):
+        return False
+    if body[:1] in (["echo"], ["ls"]):
+        return True
     if _git_commit_allowed(body):
         return True
-    if _read_segment_problem(segment, tokens, body):
-        return False
     if _git_add_allowed(body, state, cwd, patterns):
-        return True
-    if _ls_allowed(body):
         return True
     if _read_verb_allowed(body, state, cwd, preceded_by_pipe, patterns):
         return True
@@ -1364,14 +1389,17 @@ def _word_expansion_problem(token, mask):
     return None
 
 
-def _read_segment_problem(segment, tokens, body):
-    """(word, reason) for the first word of a read-verb or `git add` segment
-    the guard refuses, or None [R-TEST-WORKER-BASH-READS]. Every word after the
-    verb is checked: a path operand by _expansion_problem, which keeps a plain
-    glob such as tests/*.py, and any other word by _word_expansion_problem,
-    since a pattern or an option value the shell expands becomes operands."""
-    if body[:2] == ["git", "add"]:
-        for token in body[2:]:
+def _segment_problem(segment, tokens, body):
+    """(word, reason) for the first word of an echo, ls, git commit, `git add`
+    or read-verb segment the guard refuses, or None [R-TEST-WORKER-BASH-READS].
+    Every word after the verb is checked: a path operand by _expansion_problem,
+    which keeps a plain glob such as tests/*.py, and any other word by
+    _word_expansion_problem, since a pattern, a message or an option value the
+    shell expands becomes operands."""
+    if body[:1] == ["echo"] or body[:2] == ["git", "commit"]:
+        return _word_problem(segment, tokens, body)
+    if body[:1] == ["ls"] or body[:2] == ["git", "add"]:
+        for token in body[1:]:
             problem = _expansion_problem(token)
             if problem:
                 return token, "uses shell expansion the guard cannot resolve (%s)" % problem
@@ -1397,7 +1425,7 @@ def _read_segment_problem(segment, tokens, body):
 
 def _denied_segment_reason(segment, command):
     tokens = _shlex_tokens(segment) or []
-    found = _read_segment_problem(segment, tokens, _strip_trailing_redirect(tokens))
+    found = _segment_problem(segment, tokens, _strip_trailing_redirect(tokens))
     if found:
         return "ppl-test-worker's Bash word %s %s: %s" % (found[0], found[1], command)
     return "ppl-test-worker may not read main sources via Bash: %s" % command
@@ -1413,6 +1441,9 @@ def bash_denies_main_source_read(command, state, cwd, shapes, patterns):
     """
     if any(marker in command for marker in _SUBSTITUTION_MARKERS):
         return "ppl-test-worker may not read main sources via Bash: %s" % command
+    if _backgrounds(command):
+        return ("ppl-test-worker's Bash may not run a command in the background with &, run "
+                "each to its end: %s" % command)
     for segment, preceded_by_pipe in _segments_with_pipe_flag(command):
         if not _segment_allowed(segment, state, cwd, preceded_by_pipe, shapes, patterns):
             return _denied_segment_reason(segment, command)
@@ -1581,7 +1612,12 @@ _QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\[\s\S])*+\"|\\[\s\S]")
 # Stands in for a protected character: a word character, never a metacharacter
 # or a digit, since a quoted digit is no fd number.
 _QUOTED = "_"
-_GROUP_OPENERS = "({ \t"
+# What may stand in front of the command of a segment: the `(` and `{` of the groups it opens,
+# the reserved words a command follows (`then cp a b`) and a function's name before its body.
+# `time` is a wrapper verb, but in front of a group or a `!`.
+_LEAD_RE = re.compile(
+    r"(?:[({ \t]|(?:if|then|elif|else|while|until|do|coproc|!|function[ \t]+[^\s(){}<>&]+"
+    r"|time(?:[ \t]+-p)?(?=[ \t]*[({!]))(?=[ \t({]|$))*+")
 # A group closer on the quote mask: a `)` anywhere, since it is a
 # metacharacter, a `}` only as a word of its own. The two alternatives start on
 # different characters.
@@ -1600,29 +1636,32 @@ def _outside_quotes(text):
 
 
 def _grouping(segment):
-    """(openers, body, tail) of one raw segment, read outside quotes, or None
-    when a quote is left open. The `(` and `{` that open it are taken off its
-    start, so `(cd` reads as `cd`, while `"(ok)"` stays a word. The tail is
+    """(openers, reserved, body, tail) of one raw segment, read outside quotes,
+    or None when a quote is left open. The `(` and `{` that open it and the
+    reserved words in front of its command (_LEAD_RE) are taken off its start, so
+    `(cd` and `then cd` read as `cd`, while `"(ok)"` stays a word. The tail is
     everything from the first closer on, as (closer, the raw text after it up
     to the next closer) pairs, so `echo x) > f` is the body `echo x` and the
     tail `[(")", " > f")]`."""
     mask = _outside_quotes(segment)
     if mask is None:
         return None
-    start = len(mask) - len(mask.lstrip(_GROUP_OPENERS))
+    start = _LEAD_RE.match(mask).end()
     openers = [c for c in mask[:start] if c in "({"]
+    reserved = mask[:start].replace("(", " ").replace("{", " ").split()
     closers = [m.start() for m in _GROUP_CLOSER_RE.finditer(mask, start)]
     if not closers:
-        return openers, segment[start:], []
+        return openers, reserved, segment[start:], []
     ends = closers[1:] + [len(segment)]
     tail = [(mask[c], segment[c + 1:e]) for c, e in zip(closers, ends)]
-    return openers, segment[start:closers[0]], tail
+    return openers, reserved, segment[start:closers[0]], tail
 
 
 # A redirect operator core, longest first. An optional fd digit run and a dup
 # target are read around it. Matched on the quote mask, so a `>` inside quotes
-# is never one.
-_REDIR_CORE_RE = re.compile(r"&>>|&>|>>|>\||>&|>")
+# is never one. zsh, the shell Claude Code uses on a Mac, takes a `!` for the `|`
+# that writes past noclobber, both behind every core, and `>>&` for both streams.
+_REDIR_CORE_RE = re.compile(r"(?:&>>?|>>&?|>&?)[|!]|&>>?|>>&?|>&?")
 _WORD_END_RE = re.compile(r"[\s;&|<>]")
 
 
@@ -1658,10 +1697,14 @@ def _segment_redirects(body):
                 k -= 1
             if k < len(words) and (k == 0 or words[k - 1] in " \t"):
                 del words[k:]
-        if core in (">", ">>", ">|") or core in ("&>", "&>>"):
+        if core != ">&":
             # an fd dup written `>&` is the one case that names no file
+            named = j
             target, j = _redirect_operand(body, mask, j)
             targets.append(target)
+            if core[-1] == "!":
+                # to bash the `!` starts the file's name, so that file is a target too
+                targets.append(_redirect_operand(body, mask, named - 1)[0])
         else:
             # core == ">&": a digit run after it is a dup, a `-` after it
             # closes the fd, and a word is a file
@@ -1743,11 +1786,13 @@ def _env_command(tokens, i, cwd):
     return i, run_cwd
 
 # Wrapper verbs that run the command after them, with the options of their
-# own that are skipped. `command`, `builtin` and `time` run a builtin in the
-# current shell, so a cd behind them still moves it. `exec`, `nohup` and `nice`
-# start a new process, and a cd there moves nothing the shell keeps.
-_SHELL_WRAPPERS = frozenset({"command", "builtin", "time"})
+# own that are skipped. `command`, `builtin`, `time` and zsh's `noglob` and
+# `nocorrect` run a builtin in the current shell, so a cd behind them still moves
+# it. `exec`, `nohup` and `nice` start a new process, and a cd there moves nothing
+# the shell keeps.
+_SHELL_WRAPPERS = frozenset({"command", "builtin", "time", "noglob", "nocorrect"})
 _WRAPPER_FLAGS = {"command": frozenset({"-p"}), "builtin": frozenset(),
+                  "noglob": frozenset(), "nocorrect": frozenset(),
                   "time": frozenset({"-p"}), "exec": frozenset({"-c", "-l"}),
                   "nohup": frozenset(), "nice": frozenset()}
 _NICE_ADJUSTMENT_RE = re.compile(r"-n-?\d+|-\d+|--adjustment=-?\d+")
@@ -1783,14 +1828,90 @@ def _wrapped_command(verb, tokens, i):
             return None
     return i
 
-def _placed_in_directory(files, cwd, slash_is_contents):
+# The options of cp, mv, install and ln that take the next word, or what is glued on, as their
+# value. GNU reads options behind the operands too and any clear prefix of a long name.
+_COPY_VALUE_LETTERS = {"install": "gmoSt"}
+_COPY_VALUE_NAMES = ("--group", "--mode", "--owner", "--suffix", "--target-directory")
+
+
+def _copy_operands(verb, args):
+    """(the operands of a cp, mv, install or ln call, the directory its -t names or None,
+    whether an option stands behind an operand). An option's value is no operand, so
+    `cp a b -S .bak` writes b."""
+    letters = _COPY_VALUE_LETTERS.get(verb, "St")
+    operands, directory, late = [], None, False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            operands.extend(args[i:])
+            break
+        if tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+            continue
+        late = late or bool(operands)
+        if tok.startswith("--"):
+            name, glued, value = tok.partition("=")
+            names = [known for known in _COPY_VALUE_NAMES if known.startswith(name)]
+            option = names[0][2] if names else ""
+        else:
+            at = next((k for k in range(1, len(tok)) if tok[k] in letters), 0)
+            option = tok[at] if at else ""
+            glued = value = tok[at + 1:]
+        if not option:
+            continue
+        if not glued:
+            value = args[i] if i < len(args) else ""
+            i += 1
+        if option == "t":
+            directory = value
+    return operands, directory, late
+
+
+def _copy_targets(verb, args, cwd):
+    """The (raw, cwd, removal) targets of a cp, mv, install or ln call."""
+    files, directory, late = _copy_operands(verb, args)
+    if directory is not None:
+        # every operand is a source, and what is written is its name in the directory
+        targets = _placed_in_directory(files + [directory], cwd, False, True)
+        if len(targets) < len(files) or not files:
+            targets.append((directory or None, cwd, False))
+    elif len(files) < 2:
+        return [(None, cwd, False)]
+    else:
+        # `ln [-s] [-f] target linkname` writes linkname, not target: the LAST operand,
+        # exactly like cp/mv/install's destination. Denying the source argument instead
+        # would be a false deny that looks like a pass.
+        targets = [(files.pop(), cwd, False)]
+        if verb != "ln":
+            targets.extend(_placed_in_directory(files + [targets[0][0]], cwd, False))
+    if verb == "mv":
+        # a moved source is removed from where it was
+        targets.extend((f, cwd, True) for f in files)
+    if late:
+        # BSD's tools read no option behind an operand: there the last word is the destination
+        last = [tok for tok in args if not tok.startswith("-")][-1]
+        if last != directory:
+            targets.append((last, cwd, False))
+    return targets
+
+
+# A word of sed's that edits in place: -i or BSD's -I, alone or behind other letters in one
+# cluster (-Ei), but not behind -e or -f, whose value the rest is, and --in-place cut short
+# anywhere.
+_SED_IN_PLACE_RE = re.compile(r"-(?:-i|[^-ef]*[iI])")
+
+
+def _placed_in_directory(files, cwd, slash_is_contents, known=False):
     """(dest/<name>, cwd, True) for each source a copy or a move puts inside
-    the destination files[-1] when that names a directory on disk. A recursive
+    the destination files[-1] when that names a directory on disk, or is `known`
+    to name one. A recursive
     copy merges into that path, so one that holds runs/ (cp -r x/.ppl ~,
     cp -r x/runs ~/.ppl) takes runs/ over like a removal would. A source named
     by its contents (rsync src/, cp -r src/.) places no name of its own."""
     dest = _resolve_path_against_cwd(files[-1], cwd)
-    if not dest or not os.path.isdir(dest):
+    if not dest or not (known or os.path.isdir(dest)):
         return []
     placed = []
     for src in files[:-1]:
@@ -1850,7 +1971,7 @@ def _segment_write_targets(tokens, segment, cwd, dirstack, targets, commands=Non
             dirstack.append(cwd)
         return _cd_target(args, cwd)
 
-    if verb == "sed" and any(t == "-i" or t.startswith("-i") for t in args):
+    if verb == "sed" and any(_SED_IN_PLACE_RE.match(t) for t in args):
         targets.append((None, arg_cwd, False))
 
     if verb == "tee":
@@ -1867,21 +1988,7 @@ def _segment_write_targets(tokens, segment, cwd, dirstack, targets, commands=Non
                 targets.append((val if val else None, arg_cwd, False))
 
     if verb in ("cp", "mv", "install", "ln"):
-        # `ln [-s] [-f] target linkname` writes linkname, not target - the
-        # LAST positional argument, exactly like cp/mv/install's
-        # destination. Denying the source/target argument instead would
-        # be a false deny that looks like a pass, so this is one rule for
-        # all four rather than a special case for ln.
-        files = [t for t in args if not t.startswith("-")]
-        if len(files) >= 2:
-            targets.append((files[-1], arg_cwd, False))
-            if verb != "ln":
-                targets.extend(_placed_in_directory(files, arg_cwd, False))
-            if verb == "mv":
-                # a moved source is removed from where it was
-                targets.extend((f, arg_cwd, True) for f in files[:-1])
-        else:
-            targets.append((None, arg_cwd, False))
+        targets.extend(_copy_targets(verb, args, arg_cwd))
 
     if verb in ("rm", "touch"):
         files = [t for t in args if not t.startswith("-")]
@@ -1910,12 +2017,19 @@ def _segment_write_targets(tokens, segment, cwd, dirstack, targets, commands=Non
 
     if verb == "rsync":
         # like cp/mv/install: the LAST positional is the destination, and a
-        # --delete removes what the destination holds beyond the source
-        files = [t for t in args if not t.startswith("-")]
-        if len(files) >= 2:
+        # --delete removes what the destination holds beyond the source. A word
+        # right behind an option may be its value (`rsync a b --exclude c`), so
+        # the operand before one is a destination too.
+        places = [k for k, t in enumerate(args) if not t.startswith("-")]
+        if len(places) >= 2:
             deletes = any(t == "--del" or t.startswith("--delete") for t in args)
-            targets.append((files[-1], arg_cwd, deletes))
-            targets.extend(_placed_in_directory(files, arg_cwd, True))
+            first = len(places)
+            while first > 2 and args[places[first - 1] - 1].startswith("-"):
+                first -= 1
+            for count in range(first, len(places) + 1):
+                files = [args[k] for k in places[:count]]
+                targets.append((files[-1], arg_cwd, deletes))
+                targets.extend(_placed_in_directory(files, arg_cwd, True))
         else:
             targets.append((None, arg_cwd, False))
 
@@ -1932,6 +2046,14 @@ def _segment_write_targets(tokens, segment, cwd, dirstack, targets, commands=Non
 # A bare `&` outside quotes runs the list before it in the background and ends
 # it like a semicolon. The `&` of `&&`, `&>`, `>&`, `<&` and `|&` is none.
 _BARE_AMP_RE = re.compile(r"(?<![<>&|])&(?![>&])")
+
+
+def _backgrounds(command):
+    """True when `command` holds a bare `&`, or a quote left open so that one could hide:
+    _segments does not cut there, so what follows it would pass as words of the shape before
+    it."""
+    mask = _outside_quotes(command)
+    return mask is None or bool(_BARE_AMP_RE.search(mask))
 
 
 def _write_segments(command):
@@ -2007,6 +2129,18 @@ def _close_groups(tail, cwd, list_cwd, base_cwd, groups, open_cwds, targets):
 
 
 def _bash_write_targets(command, base_cwd, commands=None):
+    """The targets _walk_writes finds in `command`. A cd behind a reserved word, in a case arm
+    or in a function's body may run or not, so a command holding one is walked twice, with
+    every such cd followed and with none."""
+    if "$(" in command or "`" in command:
+        return [(None, base_cwd, False)] if _blinded_write_shape(command) else []
+    targets, unsure = _walk_writes(command, base_cwd, commands, True)
+    if unsure:
+        targets += _walk_writes(command, base_cwd, commands, False)[0]
+    return targets
+
+
+def _walk_writes(command, base_cwd, commands, follow):
     """(raw, cwd, removal) for every path a write-shaped Bash construct in
     `command` targets: the cwd in effect at that point, and whether the
     construct removes the path (rm, a mv or git mv source, git rm, the
@@ -2020,14 +2154,16 @@ def _bash_write_targets(command, base_cwd, commands=None):
     comment above) - the caller must treat that the same as a target that
     fails to resolve: deny, not skip. A `sh -c` or `bash -c` string is one
     opaque word: nothing inside it is read. With `commands`, every segment the
-    walk reads is appended to it (see _segment_write_targets), one it cannot
+    walk reads is appended to it (see _segment_write_targets), after one of the
+    reserved words in front of it, if any, one it cannot
     split into words as (None, its raw text, its cwd), and a command holding a
     `$(` or a backtick appends nothing: it is one unplaceable write when its
     raw text or any of its views holds a write shape (_blinded_write_shape).
+    Returned with it: whether a cd was met that may not run, which moves the cwd
+    only with `follow`.
     """
-    if "$(" in command or "`" in command:
-        return [(None, base_cwd, False)] if _blinded_write_shape(command) else []
     targets = []
+    unsure = False
     cwd = list_cwd = base_cwd
     groups = []
     open_cwds = {}
@@ -2037,7 +2173,7 @@ def _bash_write_targets(command, base_cwd, commands=None):
             list_cwd = cwd
         grouped = _grouping(segment)
         if grouped:
-            words_text, redirects = _segment_redirects(grouped[1])
+            words_text, redirects = _segment_redirects(grouped[2])
             tokens = _shlex_tokens(words_text)
         else:
             tokens = None
@@ -2049,7 +2185,9 @@ def _bash_write_targets(command, base_cwd, commands=None):
             if background:
                 cwd = list_cwd
             continue
-        openers, _, tail = grouped
+        openers, reserved, _, tail = grouped
+        if reserved and commands is not None:
+            commands.append((reserved, 0, cwd))
         for kind in openers:
             groups.append((kind, cwd, list_cwd))
             open_cwds[cwd] = open_cwds.get(cwd, 0) + 1
@@ -2057,13 +2195,32 @@ def _bash_write_targets(command, base_cwd, commands=None):
         # a cd's own redirect is the shell's, opened in the pre-cd cwd
         targets.extend((target, cwd, False) for target in redirects)
         if tokens:
-            cwd = _segment_write_targets(tokens, segment, cwd, dirstack, targets, commands)
+            stack = dirstack if follow or not reserved else list(dirstack)
+            moved = _segment_write_targets(tokens, segment, cwd, stack, targets, commands)
+            unsure = unsure or bool(reserved) and moved != cwd
+            cwd = moved if follow or not reserved else cwd
         if tail:
             cwd, list_cwd = _close_groups(tail, cwd, list_cwd, base_cwd, groups,
                                           open_cwds, targets)
+            # a command stands behind the `)` of a case pattern and of a function's `()`
+            for _, text in tail:
+                openers, reserved, body, _ = _grouping(text)
+                if reserved and commands is not None:
+                    commands.append((reserved, 0, cwd))
+                words = _shlex_tokens(_segment_redirects(body)[0]) if body.strip() else None
+                if not words:
+                    continue
+                for kind in openers:
+                    groups.append((kind, cwd, list_cwd))
+                    open_cwds[cwd] = open_cwds.get(cwd, 0) + 1
+                stack = dirstack if follow else list(dirstack)
+                moved = _segment_write_targets(words, text, cwd, stack, targets, commands)
+                unsure = unsure or moved != cwd
+                cwd = moved if follow else cwd
         if background:
             cwd = list_cwd
-    return targets
+    return targets, unsure
+
 
 def _lands_in_runs(path, runs_root, control_inbox=True, removal=True):
     """True when `path` resolves, through symlinks, under the runs directory and,
@@ -2104,8 +2261,8 @@ def bash_write_lands_in_runs(command, cwd, control_inbox=True):
         cwd = None
     runs_root = str(paths.runs_dir())
     for raw, seg_cwd, removal in dict.fromkeys(_bash_write_targets(command, cwd)):
-        resolved = _resolve_path_against_cwd(raw, seg_cwd) if raw else None
-        if resolved and _lands_in_runs(resolved, runs_root, control_inbox, removal):
+        if raw and any(_lands_in_runs(path, runs_root, control_inbox, removal)
+                       for path in _landings(raw, seg_cwd)):
             return True
     return False
 
@@ -2192,8 +2349,8 @@ def bash_write_boundary_deny(command, payload, agent, is_role, task_id, state, p
     for raw, seg_cwd, _removal in targets:
         if agent == "ppl-test-worker" and raw and _has_dotdot(raw):
             return deny("BOUNDARY_VIOLATION", _dotdot_reason("Bash write", raw))
-        resolved = _resolve_path_against_cwd(raw, seg_cwd) if raw else None
-        if resolved is None and raw is None and ("$(" in command or "`" in command):
+        landings = _landings(raw, seg_cwd) if raw else ()
+        if raw is None and ("$(" in command or "`" in command):
             # the walk reads no target of a command holding one (_bash_write_targets), so
             # the cause is that, not a path it could not resolve (M9)
             return deny("BOUNDARY_VIOLATION",
@@ -2202,25 +2359,26 @@ def bash_write_boundary_deny(command, payload, agent, is_role, task_id, state, p
                         "rather than allowed: write the file with the Write tool, or keep "
                         "the substitution or the backtick out of the command that writes: %s"
                         % command)
-        if resolved is None:
+        if not landings:
             return deny("BOUNDARY_VIOLATION",
                         "a write-shaped Bash command's target could not be "
                         "resolved, denied rather than allowed: %s" % command)
-        if not targets_repo(resolved, state):
-            continue
-        if is_role:
-            if patterns is None and boundary.ROLE_RULES[agent]["may_write"]:
-                return unknown_patterns_deny(task_id)
-            try:
-                boundary.check_path(agent, relative_to_repo(resolved, state), bound, patterns)
-            except PplError as err:
-                return deny(err.code, err.message)
-        else:
-            return deny("BOUNDARY_VIOLATION",
-                        "%s may not write repo code via Bash: %s is inside run "
-                        "%s's repo, which only ppl-code-worker and ppl-test-worker "
-                        "write, inside their boundary"
-                        % (agent or "a session with no role", resolved, task_id))
+        for resolved in landings:
+            if not targets_repo(resolved, state):
+                continue
+            if is_role:
+                if patterns is None and boundary.ROLE_RULES[agent]["may_write"]:
+                    return unknown_patterns_deny(task_id)
+                try:
+                    boundary.check_path(agent, relative_to_repo(resolved, state), bound, patterns)
+                except PplError as err:
+                    return deny(err.code, err.message)
+            else:
+                return deny("BOUNDARY_VIOLATION",
+                            "%s may not write repo code via Bash: %s is inside run "
+                            "%s's repo, which only ppl-code-worker and ppl-test-worker "
+                            "write, inside their boundary"
+                            % (agent or "a session with no role", resolved, task_id))
     return None
 
 
@@ -2404,6 +2562,22 @@ def dispatch_leak_deny(prompt, task_id, state, patterns):
                 "brief's interfaces only." % (len(hits), rel, first[:40]))
 
 
+def operator_halt_denial(task_id):
+    """The deny for a run its operator paused, stopped or destroyed, else None
+    [R-OPERATOR-HALT-HOOK]. It needs no run state, so a halt holds over an unreadable one too."""
+    record = control.read(task_id, _READ_LIMIT)
+    if record and record.get("invalid"):
+        # control.read's own invalid marker carries command=None, so testing only
+        # `record["command"] in HALTING` would miss it and permit every tool call
+        # against a run whose halt state cannot be trusted. Fail closed instead,
+        # matching control.enforce's own treatment of an unreadable control file.
+        return deny("OWNER_DECISION", record["reason"])
+    if record and record["command"] in control.HALTING:
+        return deny("OWNER_DECISION", "run %s is %s by the operator"
+                    % (task_id, control.HALTING[record["command"]]))
+    return None
+
+
 def stateless_lane_write_denial(tool, tool_input, path, payload, agent, task_id, entry):
     """R-UNROLED-REPO-WRITE while the bound run has no readable state.json, as between
     ppl lane and ppl init: the lane's registry entry names its worktree and the project
@@ -2561,16 +2735,34 @@ def _plain_glob(pattern):
     return True
 
 
-def _reflector_roots_hold(raw, cwd, task_id):
-    """True when `raw`, from `cwd`, lies inside the lane of `task_id`'s own run directory, its
-    own scratch directory or a bundle it claimed, placed through every link (escape_paths) and
-    a case variant counting where the file system says it is the same entry. The scratch
-    directory is os_sandbox.scratch_dir's, spelled here so the hook never imports that module;
-    the claims are read only when the lane's own directories do not hold `raw`."""
+def _scratch_dir(task_id):
+    """os_sandbox.scratch_dir's directory, spelled here so the hook never imports that module."""
+    return str(paths.home() / "scratch" / task_id)
+
+
+def _test_worker_reads_outside(raw, cwd, task_id):
+    """True when `raw`, read from `cwd`, is through every link the run's own brief, or a build
+    log, an rc file or the brief in the run's scratch directory: all that ppl-test-worker needs
+    outside the repo [R-TEST-WORKER-READ-TOOLS]. The main checkout, another lane's worktree, a
+    saved diff and a session transcript hold the implementation too."""
     landed = escape_paths.landing(raw, cwd)
     if not landed:
         return False
-    roots = [str(paths.run_dir(task_id)), str(paths.home() / "scratch" / task_id)]
+    brief, scratch = str(paths.run_dir(task_id) / "brief.json"), _scratch_dir(task_id)
+    return all(escape_paths.inside(form, [brief])
+               or (form.endswith((".log", ".rc", "/brief.json"))
+                   and escape_paths.inside(form, [scratch])) for form in landed[1])
+
+
+def _reflector_roots_hold(raw, cwd, task_id):
+    """True when `raw`, from `cwd`, lies inside the lane of `task_id`'s own run directory, its
+    own scratch directory or a bundle it claimed, placed through every link (escape_paths) and
+    a case variant counting where the file system says it is the same entry. The claims are
+    read only when the lane's own directories do not hold `raw`."""
+    landed = escape_paths.landing(raw, cwd)
+    if not landed:
+        return False
+    roots = [str(paths.run_dir(task_id)), _scratch_dir(task_id)]
     if all(escape_paths.inside(form, roots) for form in landed[1]):
         return True
     roots.extend(_claimed_bundles(task_id))
@@ -2798,11 +2990,17 @@ def _task_assigned(command, segments, tasks):
 _UNPLACED_CHARS = frozenset("*?[{")
 
 
-# What a segment's command position may hold that the cd follower does not see through: a
-# cd behind a control keyword, inside a function or in a string the shell runs again is not
-# one it follows [R-LANE-CROSS-TASK].
+# What a segment may hold that leaves the shell's directory open: a cd behind a control
+# keyword or inside a function runs any number of times or never, and one in a string the
+# shell runs again is not read [R-LANE-CROSS-TASK].
 _SHELL_STRUCTURE_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "for", "do",
                                     "case", "select", "function", "eval", "source", "."})
+
+
+# Commands the write walk does not unwrap that run the words after them, so a git behind one is
+# a git the segment runs [R-PUSH-DEFAULT-BRANCH].
+_RUNS_ITS_OPERANDS = frozenset({"timeout", "gtimeout", "sudo", "doas", "xargs", "stdbuf", "find",
+                                "setsid", "caffeinate", "watch", "parallel"})
 
 
 def _shell_structure(tokens, start):
@@ -2823,7 +3021,7 @@ def _unplaced_cwd(segments, cwd):
     """Why the directories a command's segments run in cannot be placed, else None: the call
     names no cwd, the walk was blinded (a $(...) or a backtick, a segment it cannot split
     into words), a segment runs a control keyword, eval, source, `.`, exec with a command or
-    a function definition (_shell_structure), behind which a cd is not followed, or a cd,
+    a function definition (_shell_structure), behind which a cd may not run once, or a cd,
     pushd, popd or env -C went where it cannot follow (a variable, cd -, pushd +N, a bare cd)
     or to a glob, a brace or a ~user it takes as written."""
     if not isinstance(cwd, str):
@@ -2833,7 +3031,7 @@ def _unplaced_cwd(segments, cwd):
     for tokens, start, _ in segments:
         structure = _shell_structure(tokens, start)
         if structure:
-            return "%s, behind which a cd is not followed" % structure
+            return "%s, behind which a cd may run or not" % structure
     for _, _, where in segments:
         if where is None:
             return "a cd, pushd, popd or env -C to a variable, cd -, pushd +N or a bare cd"
@@ -2986,6 +3184,124 @@ def _git_config_key_problem(value):
     if "$" in value or "`" in value:
         return "a config value the shell builds"
     return None
+
+
+# git push's options that change neither the refs a push updates nor what git reads them from
+# [R-PUSH-DEFAULT-BRANCH]. Any other is refused, --all, --mirror, --prune, --repo and an
+# abbreviation git would complete among them.
+_PUSH_FLAGS = frozenset({"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "-n",
+                         "--dry-run", "--porcelain", "--progress", "--no-progress", "--atomic",
+                         "--no-atomic", "--thin", "--no-thin", "--verify", "--no-verify",
+                         "--tags", "--follow-tags", "--no-follow-tags", "--no-signed",
+                         "--no-recurse-submodules", "-4", "--ipv4", "-6", "--ipv6"})
+# The branches no lane pushes whatever its registry entry records as the default one.
+_KEPT_BRANCHES = frozenset({"main", "master"})
+_PUSH_FORM = ("git push -u origin refs/heads/<branch>:refs/heads/<branch>, or git push origin "
+              "--delete refs/heads/<branch>")
+
+
+def _kept_branches(entry):
+    """The branches a lane may not push or delete [R-PUSH-DEFAULT-BRANCH], in lower case: the
+    default branch its registry entry records, main and master."""
+    recorded = entry.get("default_branch") if isinstance(entry, dict) else None
+    return _KEPT_BRANCHES | ({_branch_named(recorded)} if isinstance(recorded, str) else set())
+
+
+def _branch_named(ref):
+    """The branch `ref` names to a remote, in lower case: main for main, heads/main and
+    refs/heads/main."""
+    name = ref.lstrip("+").lower()
+    for prefix in ("refs/", "heads/"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def _push_problem(words, kept):
+    """(the refspec that updates or deletes a branch of `kept`, None) for the words after git
+    push, (None, why the guard cannot tell which refs it updates), or (None, None) for a push
+    whose every destination is another ref spelled in full [R-PUSH-DEFAULT-BRANCH]. A bare name
+    is not enough: push.default=upstream, remote.<name>.push or a symbolic ref can move it onto
+    another branch, and a push that names no ref goes where git's config says."""
+    operands, delete, why, i = [], False, None, 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word == "--":
+            operands.extend(words[i:])
+            break
+        if word in ("-d", "--delete"):
+            delete = True
+        elif word in ("-o", "--push-option"):
+            i += 1
+        elif not word.startswith("-"):
+            operands.append(word)
+        elif word not in _PUSH_FLAGS and not word.startswith(("-o", "--push-option=")):
+            why = why or "the option %s, which the guard does not read" % word
+    refspecs = operands[1:]
+    for refspec in refspecs:
+        if _branch_named(refspec.rpartition(":")[2]) in kept:
+            return refspec, None
+    built = next((word for word in words if _BUILT_WORD_CHARS & set(word)), None)
+    if built:
+        why = "%s, a word the shell builds or expands" % built
+    if why is None and not refspecs:
+        why = "no ref, which leaves the ref to git's config"
+    for refspec in refspecs:
+        _, colon, ref = refspec.rpartition(":")
+        if why is None and not (ref.startswith("refs/") and (colon or delete)):
+            why = "%s, which does not spell the ref it updates in full" % refspec
+    return None, why
+
+
+def _git_push(tokens, start, index, sub, rest, kept):
+    """What _push_problem gives for the git at `index` of a segment's `tokens` whose subcommand
+    `sub` pushes, `rest` the words after it, else None. A git the segment runs, at its command
+    position `start` or behind a word that runs the words after it, is held to the full form.
+    Any other, as in a line of prose or a search, only to `kept`."""
+    why = None
+    if sub in ("send-pack", "http-push"):
+        why = "git %s, which the guard does not read" % sub
+    elif sub == "subtree" and "push" in rest:
+        why, rest = "git subtree push, which the guard does not read", rest[rest.index("push") + 1:]
+    elif sub != "push":
+        return None
+    refspec, unread = _push_problem(rest, kept)
+    if any(_verb_name(word) == "xargs" for word in tokens[:index]):
+        why = "xargs, which adds words the command does not show"
+    runs = (index == start or start >= len(tokens) or tokens[start] in _SHELL_STRUCTURE_WORDS
+            or _verb_name(tokens[start]) in _RUNS_ITS_OPERANDS)
+    return refspec, (why or unread) if runs else None
+
+
+def _hidden_push(tokens, start, kept):
+    """What _push_problem gives for a push a segment runs with no word read as git: git-push by
+    its own name, or a push behind a word the shell builds ($GIT push), which counts only when
+    it names a branch of `kept`, since the word may be another program."""
+    name = _verb_name(tokens[start]) if start < len(tokens) else ""
+    if name in ("git-push", "git-send-pack"):
+        return _git_push(tokens, start, start, name[len("git-"):], tokens[start + 1:], kept)
+    built = next((index for index, word in enumerate(tokens) if "$" in word or "`" in word), None)
+    if built is not None and "push" in tokens[built:]:
+        return _push_problem(tokens[tokens.index("push", built) + 1:], kept)[0], None
+    return None, None
+
+
+def _spelled_push(text, kept):
+    """What _push_problem gives for a text the walk could not split into words, read line by
+    line by its spelling: a git and then a push that a kept branch follows, or that starts the
+    line."""
+    for line in text.split("\n"):
+        git = _SPELLED_GIT_RE.search(line)
+        push = git and _SPELLED_PUSH_RE.search(line, git.end())
+        if not push:
+            continue
+        for word in _SPELLED_REF_BOUND_RE.split(line[push.end():]):
+            if _branch_named(word) in kept:
+                return word, None
+        if _LEADING_GIT_RE.match(line):
+            return None, "words the guard cannot split"
+    return None, None
 
 
 def _git_config_write(rest):
@@ -3417,6 +3733,11 @@ _SPELLED_GIT_RE = re.compile(r"\bgit\b")
 _SPELLED_GIT_ANY_CASE_RE = re.compile(r"\bgit\b", re.IGNORECASE)
 _SPELLED_WORKTREE_RE = re.compile(r"\bworktree\b")
 _SPELLED_CONFIG_RE = re.compile(r"\bconfig\b")
+# What such a text spells a push by [R-PUSH-DEFAULT-BRANCH]: a line's leading git, its push, and
+# what bounds the refs after it.
+_LEADING_GIT_RE = re.compile(r"\s*(?:\S*/)?git\b")
+_SPELLED_PUSH_RE = re.compile(r"\bpush\b")
+_SPELLED_REF_BOUND_RE = re.compile(r"[\s'\":+;&|()<>]+")
 # An assignment of a variable that hands git config from elsewhere (_GIT_CONFIG_ENV_RE),
 # spelled at a word's start in a text: JAVA_HOME= and GRADLE_USER_HOME= are none, and a run of
 # word characters is tried once, from its start.
@@ -3513,7 +3834,9 @@ def lane_git_denial(command, agent, binding, cwd=None):
     - such a segment is read as written by its spelling as well (_lane_git_segments): git
       then worktree, or for a role config, each a word of its own, an alias or include set
       after git, or ppl, so a git or a ppl built behind a wrapper is judged by its spelling;
-      a git worktree list it runs is no git then worktree.
+      a git worktree list it runs is no git then worktree;
+    - a git push that updates or deletes the default branch, or that does not spell every ref
+      it updates in full, for every session on every forge [R-PUSH-DEFAULT-BRANCH].
     Aliases in the operator's own global config are the operator's, and the checkout's
     .git/config is kept from the lanes (R-LANE-SHARED-GIT-DIR)."""
     if not (isinstance(command, str) and binding.task and not binding.problem):
@@ -3544,9 +3867,12 @@ def lane_git_denial(command, agent, binding, cwd=None):
         untrusted = "a word the shell builds where ppl is spelled"
     runs_git = (any(_SPELLED_GIT_RE.search(text) for text in unread)
                 or any(_GIT_WORD_RE.search(text) for text in built))
+    kept = _kept_branches(binding.entry)
+    pushes = [_spelled_push(text, kept) for text in unread]
     for tokens, start, _ in segments:
         if tokens is None:
             continue
+        pushed = None
         word = _built_word(tokens, start)
         if word and ({"worktree", "config"} & set(tokens) or _runs_ppl_module(tokens)
                      or any(_verb_name(each) in ("ppl", "ppl.cli") for each in tokens)):
@@ -3567,6 +3893,9 @@ def lane_git_denial(command, agent, binding, cwd=None):
                 worktree = True
             if sub == "config" and role and _git_config_write(rest):
                 config = True
+            # the first push's words hold those of any later one in the segment
+            pushed = pushed or _git_push(tokens, start, index, sub, rest, kept)
+        pushes.append(pushed or _hidden_push(tokens, start, kept))
     if runs_git:
         moved = [word for tokens, _, _ in segments for word in tokens or ()
                  if _GIT_CONFIG_ENV_RE.match(word)]
@@ -3591,6 +3920,18 @@ def lane_git_denial(command, agent, binding, cwd=None):
                 "role's, its first word one of %s and no %s after it"
                 % (agent, binding.task, ", ".join(sorted(_GIT_CONFIG_READS)),
                    ", ".join(sorted(_GIT_CONFIG_ACTIONS))))
+    refspec = next((refspec for refspec, _ in pushes if refspec), None)
+    if refspec:
+        return ("BOUNDARY_VIOLATION",
+                "lane %s may not push to or delete the default branch (%s): the pipeline ends at "
+                "approval and a person merges, so push the lane's own branch, as %s"
+                % (binding.task, refspec[:80], _PUSH_FORM))
+    why = next((why for _, why in pushes if why), None)
+    if why:
+        return ("BOUNDARY_VIOLATION",
+                "lane %s may not run git push with %s: the guard reads every ref a push updates, "
+                "so that nothing moves it onto another branch. Write it as %s"
+                % (binding.task, why[:160], _PUSH_FORM))
     return None
 
 
@@ -3603,14 +3944,47 @@ def _named_task(argv):
         return None
 
 
+def _readings(payload):
+    """The calls a shell may take `payload` for. It drops a backslash and the newline after it
+    before it reads a word, so a command with such a line is judged joined. A backslash that
+    ends a comment or a line of a quoted heredoc joins nothing, so a command that may hold
+    either is judged as written too, as is one that asks to leave the OS sandbox, whose shape
+    check reads every character."""
+    tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    joined = _CONTINUED_LINE_RE.sub(r"\1", command) if isinstance(command, str) else command
+    if joined == command:
+        return [payload]
+    as_joined = dict(payload, tool_input=dict(tool_input, command=joined))
+    if "#" in command or "<<" in command or escape.flagged(payload):
+        return [payload, as_joined]
+    return [as_joined]
+
+
 def _decide(payload, argv=()):
-    """The decision on one tool call, for the hook whose command line is `argv`."""
+    """The decision on one tool call, for the hook whose command line is `argv`: a refusal when
+    any reading of the call gets one [R-GUARD-CONTINUED-LINES]."""
+    for reading in _readings(payload):
+        refusal = _judge(reading, argv)
+        if refusal:
+            return refusal
+    return None
+
+
+def _judge(payload, argv=()):
+    """The decision on one reading of a tool call, for the hook whose command line is
+    `argv`."""
     if not isinstance(payload, dict):
         return None
-    tool = payload.get("tool_name", "")
+    tool = named = payload.get("tool_name", "")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         tool_input = {}
+    if named in SHELL_TOOLS and named != "Bash":
+        # a Monitor call that watches a WebSocket has no command to judge
+        tool = "Bash"
+        tool_input = dict(tool_input, command=tool_input.get("command") or "")
+        payload = dict(payload, tool_name=tool, tool_input=tool_input)
     agent = payload.get("agent_type")
     # The lane binding, read once and only when a check needs it: the role checks just
     # below decide from the call alone.
@@ -3665,6 +4039,10 @@ def _decide(payload, argv=()):
     denied = denied_tools(active)
     if isinstance(tool, str) and tool in denied:
         return deny("BOUNDARY_VIOLATION", denied[tool])
+    # the same three by what the call does, whatever the server is registered as
+    why = _forges.denied_call(tool, tool_input)
+    if why:
+        return deny("BOUNDARY_VIOLATION", why)
 
     # R-JIRA-NO-ROLE-TOOL: no role calls a tracker MCP write tool of any known
     # tracker, run or no run, merged or not. The CLI twin is R-TRACKER-CLI-NO-ROLE.
@@ -3729,6 +4107,20 @@ def _decide(payload, argv=()):
         return refusal
     if binding().problem:
         return None
+    # R-GUARD-SHELL-TOOLS: every lane check below reads sh, so a cmdlet that writes or reads a
+    # file is no write and no read to it
+    if named == "PowerShell" and binding().task:
+        return deny("BOUNDARY_VIOLATION",
+                    "PowerShell may not run in lane %s: the guard reads sh, so it cannot tell "
+                    "what a PowerShell command writes. Run the command with Bash"
+                    % binding().task)
+    # R-LANE-FORGE-BRANCH-WRITE
+    if binding().task and _forges.changes_branch(tool, tool_input):
+        return deny("BOUNDARY_VIOLATION",
+                    "lane %s may not call %s: it can change a branch on the forge with no commit "
+                    "of the run, so no gate, verifier or write boundary sees it. Commit in the "
+                    "worktree and run git push -u origin refs/heads/<branch>:refs/heads/<branch>"
+                    % (binding().task, tool))
 
     # R-LANE-START-DIR-PROTECTED, R-LANE-CROSS-WRITE, R-LANE-CROSS-TASK and
     # R-LANE-SHARED-GIT-DIR: before the bound run's state is read, so a lane before ppl init
@@ -3774,8 +4166,9 @@ def _decide(payload, argv=()):
         if task_id:
             # R-UNROLED-REPO-WRITE before ppl init, or over an unreadable state.json: the
             # lane's own worktree and repo place the write instead
-            return stateless_lane_write_denial(tool, tool_input, path, payload, agent,
-                                               task_id, binding().entry)
+            return (operator_halt_denial(task_id)
+                    or stateless_lane_write_denial(tool, tool_input, path, payload, agent,
+                                                   task_id, binding().entry))
         return None
 
     is_role = agent in boundary.ROLE_RULES
@@ -3812,7 +4205,12 @@ def _decide(payload, argv=()):
         if bash_result:
             return bash_result
 
-    hits_repo = targets_repo(path, state)
+    # Claude Code collapses a .. in the text and the kernel follows the link before it, so an
+    # edit whose path holds one is judged by both
+    landings = (path,) if path else ()
+    if path and ".." in path.split("/"):
+        landings += _landings(path, payload.get("cwd"))
+    hits_repo = [targets_repo(landing, state) for landing in landings]
     # Every call from here on is the bound run's, whatever the session's cwd: the hook
     # fires only in its own lane's session, which ppl lane started with this run's
     # settings, so neither cwd nor the target path has to place the call. An unroled
@@ -3830,16 +4228,9 @@ def _decide(payload, argv=()):
         if denial:
             return denial
 
-    record = control.read(task_id, _READ_LIMIT)
-    if record and record.get("invalid"):
-        # control.read's own invalid marker carries command=None, so testing only
-        # `record["command"] in HALTING` would miss it and permit every tool call
-        # against a run whose halt state cannot be trusted. Fail closed instead,
-        # matching control.enforce's own treatment of an unreadable control file.
-        return deny("OWNER_DECISION", record["reason"])
-    if record and record["command"] in control.HALTING:
-        return deny("OWNER_DECISION",
-                    "run %s is %sd by the operator" % (task_id, record["command"]))
+    halted = operator_halt_denial(task_id)
+    if halted:
+        return halted
 
     # R-TEST-WORKER-READ-TOOLS / R-TEST-WORKER-BASH-READS: the test worker
     # writes tests from behaviour, never from the implementation (5.3/5.4).
@@ -3903,6 +4294,11 @@ def _decide(payload, argv=()):
                                     "ppl-test-worker may not read %s: only test sources are "
                                     "visible to it, reading the implementation is the exact "
                                     "channel this cage exists to close" % target)
+                elif not _test_worker_reads_outside(raw, payload.get("cwd"), task_id):
+                    return deny("BOUNDARY_VIOLATION",
+                                "ppl-test-worker may not read %s: outside the run's repo it reads "
+                                "only its brief.json and the .log and .rc files in %s, each by its "
+                                "own path" % (target, _scratch_dir(task_id)))
 
     if agent == "ppl-reflector" and tool in READ_TOOLS:
         reason = reflector_read_denial(tool, tool_input, payload, task_id)
@@ -3922,7 +4318,7 @@ def _decide(payload, argv=()):
     if is_role:
         if agent == "ppl-test-worker" and _has_dotdot(path):
             return deny("BOUNDARY_VIOLATION", _dotdot_reason(tool, path))
-        if not hits_repo:
+        if not all(hits_repo):
             # check_path alone would not close this: its test-worker branch
             # returns as soon as a path looks like a test source, so a
             # test-shaped path outside the tree would pass. A pipeline role has
@@ -3935,12 +4331,13 @@ def _decide(payload, argv=()):
         try:
             bound = store.read_json(paths.run_dir(task_id) / "boundary.json",
                                     {"write": [], "forbid": []}, _READ_LIMIT)
-            boundary.check_path(agent, relative_to_repo(path, state), bound, patterns)
+            for landing in landings:
+                boundary.check_path(agent, relative_to_repo(landing, state), bound, patterns)
         except PplError as err:
             return deny(err.code, err.message)
         return None
 
-    if hits_repo:
+    if any(hits_repo):
         # DESIGN 5.3: the orchestrator writes state through ppl and nothing else.
         # It carries no agent_type, and neither does any other session, so the
         # discriminator is the target path: inside the bound run's repo it is
@@ -4050,12 +4447,20 @@ def main():
     # The lane binding is the hook's own command line [R-LANE-HOOK-BINDING]. The python
     # floor ran before any of it was read.
     argv = sys.argv[1:]
+    # R65: hooks exist only in lane sessions, and --task on the command line says this is one
+    lane = ppl_python_floor.in_lane(argv)
     try:
         payload = json.load(sys.stdin)
     except Exception:
+        payload = None
+    if not isinstance(payload, dict):
+        # no tool and no role to judge the call by [R-GUARD-INTERNAL-ERROR-DENIES-ROLES]
+        if lane:
+            sys.stdout.write(json.dumps(deny(
+                "BOUNDARY_VIOLATION",
+                "the guard could not read this call as a JSON object, lane call refused")))
+            sys.stdout.flush()
         return 0
-    # R65: hooks exist only in lane sessions, and --task on the command line says this is one
-    lane = ppl_python_floor.in_lane(argv)
     _DEADLINE["passed"] = False
     disarm = None
     try:

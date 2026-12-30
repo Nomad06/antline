@@ -26,7 +26,9 @@ Each tick:
    `NEEDS_REPLY_ONLY` gets its draft posted. `DISAGREE` and `NEEDS_OWNER` go to the owner.
 5. Post a reply: write it to `<!-- include: harness/scratch -->/<TASK-ID>/reply-<id>.md`, then run
    `<!-- include: os/gh --> api repos/<!-- include: os/forge-repo -->/pulls/<number>/comments/<id>/replies -F body=@<!-- include: harness/scratch -->/<TASK-ID>/reply-<id>.md`.
-   <!-- include: os/flag-note --> **You do not resolve a thread, approve or merge** - when
+   <!-- include: os/flag-note --> A thread whose id starts with `review-` is the text of a whole
+   review and takes no reply: show its draft to the owner and record it the same way.
+   **You do not resolve a thread, approve or merge** - when
    the hook is armed those three are denied outright [R-FORGE-GH-NO-APPROVE-MERGE]. After
    posting, record it:
    `ppl review answered --thread <id> --sha <sha> --classification <c> --last-note-id <id> --generation <GENERATION>`.

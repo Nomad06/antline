@@ -38,8 +38,49 @@ class TestStudioSession(panel_client.StudioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload, [])
 
+    def test_the_cookie_alone_opens_the_studios_own_files_and_nothing_else(self):
+        # rule: R-STUDIO-SESSION-TOKEN
+        # a browser sends a cookie of 127.0.0.1 to every port there, so any local server the
+        # user opens learns this one
+        page = panel_client.page_headers()
+        cookie = page["Cookie"].partition("=")[2]
+        for path in ("/", "/runs", "/static/app.js", "/static/pages/home.js"):
+            with self.subTest(path=path):
+                self.assertEqual(panel_client.call("GET", path, base=page)[0], 200)
+        run.init("DEMO-1", "https://j/x", "/tmp/repo")
+        json_type = {"Content-Type": "application/json"}
+        for method, path in (("GET", "/api/runs"), ("GET", "/api/runs/DEMO-1"),
+                             ("GET", "/api/runs/DEMO-1/log"), ("GET", "/api/setup"),
+                             ("GET", "/api/routing/presets"), ("GET", "/nope"),
+                             ("GET", "//x/api/runs"),
+                             ("POST", "/api/runs/DEMO-1/control"), ("POST", "/runs"),
+                             ("POST", "/api/setup/claude"), ("PUT", "/api/routing"),
+                             ("PUT", "/static/app.js")):
+            for token in (None, "", "1", cookie, session.token() + "x", "\xe9"):
+                with self.subTest(method=method, path=path, token=token):
+                    headers = dict(page, **json_type)
+                    if token is not None:
+                        headers["X-PPL"] = token
+                    status, payload, _ = panel_client.call(
+                        method, path, body=None if method == "GET" else {"command": "pause"},
+                        base=headers)
+                    self.assertEqual((status, payload["error_code"]), (403, "SESSION_REQUIRED"))
+        self.assertFalse((paths.run_dir("DEMO-1") / "control.json").exists())
+
+    def test_the_cookie_buys_no_token(self):
+        # rule: R-STUDIO-SESSION-TOKEN
+        page = panel_client.page_headers()
+        cookie = page["Cookie"].partition("=")[2]
+        status, payload, headers = panel_client.call("GET", "/?t=" + cookie, base=page)
+        self.assertEqual((status, payload["error_code"]), (403, "SESSION_REQUIRED"))
+        self.assertNotIn("Set-Cookie", headers)
+        for path in ("/", "/runs", "/static/enter.js", "/?t=" + session.token()):
+            _, body, headers = panel_client.call("GET", path, base=page)
+            self.assertNotIn(session.token().encode("ascii"), body, path)
+            self.assertNotIn(session.token(), "".join(headers.values()), path)
+
     def test_a_malformed_foreign_cookie_does_not_hide_the_session(self):
-        valid = "%s=%s" % (session.COOKIE, session.token())
+        valid = panel_client.page_headers()["Cookie"]
         for cookie in (valid + "; a=b c",
                        "a=b c; " + valid,
                        "foo; " + valid,
@@ -49,27 +90,19 @@ class TestStudioSession(panel_client.StudioTestCase):
                        "%s; %s=stale" % (valid, session.COOKIE)):
             with self.subTest(cookie=cookie):
                 status, payload, _ = panel_client.call(
-                    "GET", "/api/runs", base={"Host": panel_client.HOST, "Cookie": cookie})
+                    "GET", "/api/runs", base=dict(panel_client.session_headers(), Cookie=cookie))
                 self.assertEqual(status, 200)
                 self.assertEqual(payload, [])
 
-    def test_the_url_token_is_exchanged_for_a_cookie(self):
-        token = session.token()
-        status, _, headers = panel_client.call("GET", "/?t=" + token,
-                                               base={"Host": panel_client.HOST})
-        self.assertEqual(status, 302)
-        self.assertEqual(headers["Location"], "/")
-        self.assertIn("ppl_session=" + token, headers["Set-Cookie"])
+    def test_the_url_token_opens_the_entry_page_and_sets_the_cookie(self):
+        status, body, headers = panel_client.call("GET", "/?t=" + session.token(),
+                                                  base={"Host": panel_client.HOST})
+        self.assertEqual(status, 200)
+        self.assertIn(b'<script src="/static/enter.js"></script>', body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Set-Cookie"].split(";")[0], panel_client.page_headers()["Cookie"])
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
-
-    def test_the_exchange_redirect_has_no_fragment_of_its_own(self):
-        # The browser keeps the fragment it opened with (`/?t=..#/setup`) across a
-        # redirect only when the Location carries none.
-        status, _, headers = panel_client.call("GET", "/?t=" + session.token(),
-                                               base={"Host": panel_client.HOST})
-        self.assertEqual(status, 302)
-        self.assertNotIn("#", headers["Location"])
 
     def test_the_url_token_is_not_exchanged_under_a_foreign_host(self):
         # rule: R-STUDIO-HOST-CHECK
@@ -103,8 +136,10 @@ class TestStudioSession(panel_client.StudioTestCase):
 
     def test_every_start_makes_a_new_token(self):
         first = session.start(panel_client.PORT)
+        cookie = session.cookie_header()
         second = session.start(panel_client.PORT)
         self.assertNotEqual(first, second)
+        self.assertNotEqual(cookie, session.cookie_header())
         self.assertGreaterEqual(len(second), 40)
         self.assertEqual(session.url(), "http://127.0.0.1:%d/?t=%s" % (panel_client.PORT, second))
 
@@ -138,8 +173,7 @@ class TestStudioSession(panel_client.StudioTestCase):
         self.assertEqual(status, 200)
 
     def test_header_names_are_matched_without_regard_to_case(self):
-        base = {"host": panel_client.HOST,
-                "cookie": "%s=%s" % (session.COOKIE, session.token())}
+        base = {name.lower(): value for name, value in panel_client.session_headers().items()}
         status, payload, _ = panel_client.call("GET", "/api/runs", base=base)
         self.assertEqual(status, 200)
         self.assertEqual(payload, [])

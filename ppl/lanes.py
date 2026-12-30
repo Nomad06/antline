@@ -239,10 +239,12 @@ def _listing(items):
 
 
 def claim(task_id, harness, harness_sha, repo, worktree, session_id, harness_max, machine_max,
-          risk=None):
+          risk=None, default_branch=None):
     """Reserve the lowest free lane for `task_id`. ILLEGAL_TRANSITION when the task already has
     one, BUSY when the machine or the harness is at its limit. `risk`, the tier `ppl lane --risk`
-    was given, is recorded for `ppl init` to take, and a lane started without it records none."""
+    was given, is recorded for `ppl init` to take, and a lane started without it records none.
+    `default_branch` is recorded for the guard, which lets no session of the lane push it
+    [R-PUSH-DEFAULT-BRANCH]: no session can write the registry."""
     with _locked():
         lanes = read()
         if any(item.get("task") == task_id for item in lanes):
@@ -262,16 +264,20 @@ def claim(task_id, harness, harness_sha, repo, worktree, session_id, harness_max
                   "pid": None, "started": store.now()}
         if risk is not None:
             record["risk"] = risk
+        if default_branch is not None:
+            record["default_branch"] = default_branch
         _write(lanes + [record])
         return record
 
 
-def set_pid(task_id, pid):
+def set_pid(task_id, pid, started=None):
+    """Record the lane's session process and its start time (run.process_started_at): a pid
+    alone may name another process once the session is gone [R-PANEL-SIGTERM-PID]."""
     with _locked():
         lanes = read()
         for item in lanes:
             if item.get("task") == task_id:
-                item["pid"] = pid
+                item["pid"], item["pid_started"] = pid, started
         _write(lanes)
 
 

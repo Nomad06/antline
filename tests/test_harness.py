@@ -1718,7 +1718,7 @@ class TestRenderSkill(HarnessTestCase):
         rendered = harness.render_skill(harness.load(name))
         for relative, text in rendered.items():
             self.assertNotIn("<default-branch>", text, relative)
-        self.assertIn("origin/trunk...HEAD | grep -E 'src/test/", rendered["references/gates.md"])
+        self.assertIn("origin/trunk...HEAD || echo src/test/", rendered["references/gates.md"])
         for relative in ("references/gates.md", "references/stage-1-baseline.md",
                          "references/stage-8-after-merge.md"):
             self.assertIn("branch trunk here", rendered[relative], relative)
@@ -1767,8 +1767,8 @@ class TestRenderSkill(HarnessTestCase):
         maven = self.render("example-maven")["references/gates.md"]
         generic = self.render("example-generic")["references/gates.md"]
         self.assertIn("ppl evidence add --check test-lint", maven)
-        self.assertIn("git -C <worktree> diff --name-only origin/master...HEAD | "
-                      "grep -E 'src/test/.*\\.java$'", maven)
+        self.assertIn("git -C <worktree> diff --name-only --diff-filter=d origin/master...HEAD ",
+                      maven)
         # the secret scan runs with the fast gates, so its recipe ends the fast section
         self.assertLess(maven.index("--check secret-scan"), maven.index("--check integration-tests"))
         self.assertLess(maven.index("--check integration-tests"), maven.index("--check test-lint"))
@@ -1776,6 +1776,36 @@ class TestRenderSkill(HarnessTestCase):
         self.assertNotIn("src/test/", generic)
         for gates in (maven, generic):
             self.assertIn("ppl evidence add --check secret-scan", gates)
+
+    def test_the_test_lint_recipe_fails_when_git_cannot_say_what_changed(self):
+        repo = Path(tmphome.mkdtemp(prefix="pplrecipe-"))
+        tests = repo / "src" / "test"
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+        def rc():
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "work")
+            return fixtures.run_gate_recipe(gates, "test-lint", str(repo.parent / (repo.name + "-s")),
+                                            {"<worktree>": str(repo), "<TASK-ID>": "T-1"})
+
+        gates = self.render("example-maven")["references/gates.md"]
+        tests.mkdir(parents=True)
+        (tests / "OldTest.java").write_text("class OldTest {}\n", encoding="utf-8")
+        git("init", "-q", "-b", "master")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        git("update-ref", "refs/remotes/origin/master", "HEAD")
+        (tests / "OldTest.java").unlink()
+        (tests / "NewTest.java").write_text("class NewTest {}\n", encoding="utf-8")
+        self.assertEqual(rc(), "0")
+        (tests / "NewTest.java").write_text("class NewTest {\t}\n", encoding="utf-8")
+        self.assertEqual(rc(), "1")
+        (tests / "NewTest.java").write_text("class NewTest {}\n", encoding="utf-8")
+        self.assertEqual(rc(), "0")
+        git("update-ref", "-d", "refs/remotes/origin/master")
+        self.assertEqual(rc(), "1")
 
     def test_write_skill_writes_every_rendered_file(self):
         fixtures.install_harness("example-maven")
@@ -1828,7 +1858,8 @@ class TestRenderSkill(HarnessTestCase):
                       "--no-recurse-submodules origin main\n"
                       % os.path.realpath("/home/dev/src/project"),
                       generic["references/stage-1-baseline.md"])
-        self.assertIn("diff origin/main...HEAD", generic["references/gates.md"])
+        self.assertIn("`main` before this session started",
+                      generic["references/stage-1-baseline.md"])
         # the session stays in the workspace, so each gate changes into the worktree itself
         self.assertIn("(cd <worktree> && make test TEST=<test_class>) > "
                       "%s/<TASK-ID>/focused-tests.log 2>&1" % os_sandbox.scratch_root(),

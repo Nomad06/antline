@@ -214,6 +214,16 @@ class TestUsage(unittest.TestCase):
         self.assertEqual(usage.run_usage(self.dir),
                          {"ppl-verifier": {"m": {"output": 4}}})
 
+    def test_a_count_that_is_no_number_is_refused_naming_the_log(self):
+        for models in ({"m": 3}, {"m": {"output": "7"}}, {"m": {"output": float("nan")}},
+                       {"m": {"output": -5}}, {"m": {"output": True}}):
+            self.log([{"event": "usage", "agent_id": "a1", "role": "ppl-verifier",
+                       "models": models}])
+            with self.subTest(models=models), self.assertRaises(PplError) as caught:
+                usage.run_usage(self.dir)
+            self.assertEqual(caught.exception.code, "SCHEMA_INVALID")
+            self.assertIn(str(self.dir / "log.jsonl"), caught.exception.message)
+
     def write_config(self, text):
         paths.config_file().write_text(text, encoding="utf-8")
 

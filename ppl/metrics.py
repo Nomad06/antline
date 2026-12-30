@@ -352,8 +352,15 @@ def _usage_metrics(run_records, producer_key):
         if producer_key is not None and _accepted_runs(run_records, None):
             why = "no done task was accepted by producer %s yet" % producer_key
         return tuple(_metric(None, why) for _ in range(3))
-    usages = [u for u in (usage.run_usage(directory) for _, directory in accepted)
-              if _run_models(u)]
+    usages = []
+    for _, directory in accepted:
+        try:
+            roles = usage.run_usage(directory)
+        except PplError:
+            # one run's damaged log must not stop the report, see _accepted_runs
+            continue
+        if _run_models(roles):
+            usages.append(roles)
     if not usages:
         why = ("%d accepted task(s) but no usage recorded - the usage hook of a lane `ppl "
                "lane` starts records it" % len(accepted))
@@ -474,11 +481,14 @@ def _accepted_runs(run_records, producer_key):
     those whose accepted PASS verdict (the one at the run's `candidate_sha`)
     has `producer_key`, or all of them when it is None. Reads state.json
     directly so an archived run counts too [R-METRIC-SCANS-ARCHIVE]. A run whose
-    state.json cannot be parsed is skipped: its lane's sandbox can write it, and one
-    run must not stop the report."""
+    state.json or log cannot be read is skipped: its lane's sandbox can write them, and
+    one run must not stop the report."""
     accepted = []
     for task_id, directory in run_records:
-        events = store.read_log_at(directory)
+        try:
+            events = store.read_log_at(directory)
+        except PplError:
+            continue
         if not _event(events, "init") or not _event(events, "lifecycle", to="done"):
             continue
         if producer_key is not None:
@@ -603,7 +613,7 @@ def _pass_dates(run_records):
     for task_id, directory in run_records:
         try:
             events = store.read_log_at(directory)
-        except OSError:
+        except (PplError, OSError):
             continue
         for ev in events:
             if not isinstance(ev, dict) or ev.get("event") != "verdict" \

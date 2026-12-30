@@ -412,7 +412,8 @@ def start(link, harness_name=None, slug="work", cwd=None, exec_=True, risk=None)
         mcp = lane_render.mcp_source(project_dir=checkout)
         session_id = str(uuid.uuid4())
         entry = lanes.claim(task_id, name, sha, checkout, worktree, session_id,
-                            harness.lanes_max(doc), config.lanes_max(), risk=risk)
+                            harness.lanes_max(doc), config.lanes_max(), risk=risk,
+                            default_branch=default)
         undo.append(("release lane %s" % entry["lane"], lambda: lanes.release(task_id)))
         # after the claim, so a task whose lane still runs is told that instead
         start_dir = lanes.start_dir(task_id)
@@ -442,7 +443,7 @@ def start(link, harness_name=None, slug="work", cwd=None, exec_=True, risk=None)
         extra = _lane_env(entry)
         if not exec_:
             return {"argv": prefix + argv, "env": extra, "cwd": str(start_dir)}
-        lanes.set_pid(task_id, os.getpid())
+        lanes.set_pid(task_id, os.getpid(), run.process_started_at(os.getpid()))
         _exec(argv, extra, start_dir, prefix)
     except BaseException as error:
         _undo(undo, error)
@@ -485,11 +486,11 @@ def resume(task_id, exec_=True):
     extra = _lane_env(entry)
     if not exec_:
         return {"argv": prefix + argv, "env": extra, "cwd": str(start_dir)}
-    lanes.set_pid(task_id, os.getpid())
+    lanes.set_pid(task_id, os.getpid(), run.process_started_at(os.getpid()))
     try:
         _exec(argv, extra, start_dir, prefix)
     except PplError:
-        lanes.set_pid(task_id, entry.get("pid"))
+        lanes.set_pid(task_id, entry.get("pid"), entry.get("pid_started"))
         raise
 
 

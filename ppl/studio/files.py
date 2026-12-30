@@ -180,8 +180,8 @@ def _plan(key, text, expected):
             raise _escape(rel)
     current = _bytes(target)
     if digest(current) != expected:
-        raise PplError("CHANGED_ON_DISK", "%s changed since the page loaded it: reload to "
-                       "see the new content, your edit is still in the page" % key)
+        raise PplError("CHANGED_ON_DISK", "%s changed since it was read for this edit: reload "
+                       "to see the new content, an edit in the page is still there" % key)
     mode = stat.S_IMODE(target.stat().st_mode) if target.is_file() else None
     return key, target, current, data, mode
 

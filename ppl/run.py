@@ -25,9 +25,12 @@ INACTIVITY_TIMEOUT_SECONDS = 4 * 60 * 60
 
 
 def process_started_at(pid):
+    """When the process started, as ps prints it, "" when there is none. Always in UTC and the
+    C locale, so two calls agree whatever terminal each one runs in."""
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC"))
         return out.stdout.strip()
     except Exception:
         return ""
@@ -51,6 +54,13 @@ def load(task_id, limit=None):
     state = store.read_json(state_path(task_id), limit=limit)
     if state is None:
         raise PplError("SCHEMA_INVALID", "no run for %s. Run ppl init first." % task_id)
+    # save() writes under the id the state holds, so a state of another run would be saved
+    # over that run's own
+    if not isinstance(state, dict) or state.get("task_id") != task_id:
+        raise PplError("SCHEMA_INVALID", "%s is not the state of run %s, it names %r. Restore "
+                       "it, or remove the run with ppl destroy --scope local --task %s"
+                       % (state_path(task_id), task_id,
+                          state.get("task_id") if isinstance(state, dict) else None, task_id))
     return state
 
 
@@ -64,7 +74,6 @@ RISK_TIERS = ("low", "normal", "high")
 def _new_state(task_id, tracker_url, repo, risk="normal", model_check="verified",
                harness=None, usd_max=0.0, prices=None, routing_preset=None,
                os_sandboxed=False, lane=None):
-    pid = os.getpid()
     budgets = dict(DEFAULT_BUDGETS)
     budgets["usd_max"] = usd_max
     budgets["prices"] = prices or {}
@@ -90,7 +99,6 @@ def _new_state(task_id, tracker_url, repo, risk="normal", model_check="verified"
         "deadline": store.deadline_in(INACTIVITY_TIMEOUT_SECONDS),
         "last_activity_at": store.now(),
         "budgets": budgets,
-        "orchestrator": {"pid": pid, "started_at": process_started_at(pid)},
         "mr": {"iid": None, "url": None, "approved_sha": None,
                "merged_sha": None, "merged_url": None},
         "last_durable_fact": "run initialised",

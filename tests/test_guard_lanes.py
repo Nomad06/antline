@@ -1389,6 +1389,140 @@ class TestLaneProtection(LaneCase):
             with self.subTest(allowed=command):
                 self.assertIsNone(self.bash(command))
 
+    def test_a_push_to_or_a_delete_of_the_default_branch_is_denied(self):
+        # rule: R-PUSH-DEFAULT-BRANCH
+        # the pipeline ends at approval and a person merges, on every forge, so no session of a
+        # lane moves or deletes the branch that merge lands on, however the push spells it
+        worktree = self.worktree[LANE_A]
+        for command in ("git push origin main", "git push -u origin main",
+                        "git push origin main:main", "git push origin HEAD:main",
+                        "git push origin feature-x:main", "git push origin HEAD:refs/heads/main",
+                        "git push origin refs/heads/main:refs/heads/main",
+                        "git push origin HEAD:heads/main", "git push origin refs/heads/main",
+                        "git push origin HEAD:refs/heads/MAIN", "git push origin :main",
+                        "git push origin :refs/heads/main", "git push origin --delete main",
+                        "git push origin -d refs/heads/main", "git push --delete origin main",
+                        "git push origin refs/heads/x:refs/heads/x HEAD:refs/heads/main",
+                        "git push origin 'main'", 'git push origin HEAD:refs/heads/ma"in"',
+                        "git push -o ci.skip origin HEAD:refs/heads/main",
+                        "git push --push-option=ci.skip origin HEAD:refs/heads/main",
+                        "git push origin -- HEAD:refs/heads/main",
+                        "git push https://gitlab.example.com/g/p.git HEAD:refs/heads/main",
+                        "git -C %s push origin main" % worktree,
+                        "/usr/bin/git push origin main", "cd %s && git push origin main" % worktree,
+                        "git push origin main 2>&1 | tail -3", "make & git push origin main",
+                        "(git push origin main)", "echo $(git push origin main)",
+                        "env GIT_TRACE=1 git push origin main", "timeout 60 git push origin main",
+                        "if true; then git push origin main; fi",
+                        "G=git; $G push origin main", "$(command -v git) push origin main",
+                        "git send-pack origin HEAD:refs/heads/main",
+                        "git push --receive-pack=x origin main",
+                        "WHERE=$HOST git push origin main", "timeout $LIMIT git push origin main",
+                        "git push origin main # that's it"):
+            for agent in (None, "ppl-code-worker", "general-purpose"):
+                with self.subTest(command=command, agent=agent):
+                    reason = self.deny_reason(self.bash(command, agent=agent))
+                    self.assertIn("BOUNDARY_VIOLATION", reason)
+                    self.assertIn("may not push to or delete the default branch", reason)
+
+    def test_a_push_that_does_not_spell_its_destination_in_full_is_denied(self):
+        # rule: R-PUSH-DEFAULT-BRANCH
+        # where these land is up to git's config (push.default, branch.<name>.merge,
+        # remote.<name>.push), to a link a ref is, or to the shell, none of which the command shows
+        for command in ("git push", "git push origin", "git push -u origin", "git push --tags",
+                        "git push origin HEAD", "git push -u origin HEAD", "git push origin @",
+                        "git push origin feature-x", "git push origin refs/heads/feature-x",
+                        "git push origin HEAD:feature-x", "git push origin feature-x:HEAD",
+                        "git push origin :", "git push --delete origin feature-x",
+                        "git push --all origin", "git push --mirror origin",
+                        "git push --branches origin", "git push --repo=origin refs/heads/x",
+                        "git push --mirr origin refs/heads/x:refs/heads/x",
+                        "git push --prune origin refs/heads/x:refs/heads/x",
+                        "git push --recurse-submodules=on-demand origin "
+                        "refs/heads/x:refs/heads/x",
+                        "git push origin 'refs/heads/*:refs/heads/*'",
+                        "git push origin refs/heads/x:refs/heads/{x,main}",
+                        'git push origin "HEAD:refs/heads/$BRANCH"',
+                        "git push origin HEAD:refs/heads/$(git branch --show-current)",
+                        "git push $WHERE refs/heads/x:refs/heads/x",
+                        "echo x | xargs git push origin refs/heads/x:refs/heads/x",
+                        "timeout 60 git push", "sudo git push origin", "A=$B git push",
+                        "timeout $LIMIT git push origin",
+                        "git send-pack origin refs/heads/x:refs/heads/x",
+                        "git subtree push --prefix=lib origin x",
+                        "git push origin # it's the branch HEAD is on"):
+            for agent in (None, "ppl-code-worker", "general-purpose"):
+                with self.subTest(command=command, agent=agent):
+                    reason = self.deny_reason(self.bash(command, agent=agent))
+                    self.assertIn("BOUNDARY_VIOLATION", reason)
+                    self.assertIn("refs/heads/<branch>:refs/heads/<branch>", reason)
+
+    def test_a_push_that_spells_another_branch_in_full_is_allowed(self):
+        own = "%s-work" % LANE_A
+        for command in ("git push -u origin refs/heads/%s:refs/heads/%s" % (own, own),
+                        "git push origin HEAD:refs/heads/%s" % own,
+                        "git push origin refs/heads/%s:refs/heads/%s 2>&1 | tail -5" % (own, own),
+                        "git -C %s push origin HEAD:refs/heads/%s" % (self.worktree[LANE_A], own),
+                        "git push --no-verify --no-follow-tags --no-recurse-submodules -u origin "
+                        "refs/heads/x:refs/heads/x",
+                        "git push -o ci.skip origin HEAD:refs/heads/x",
+                        "git push origin --delete refs/heads/%s" % own,
+                        "git push origin :refs/heads/%s" % own,
+                        "git push origin HEAD:refs/heads/main-fix",
+                        "git push origin HEAD:refs/heads/fix/main",
+                        "git push origin refs/tags/v1:refs/tags/v1",
+                        # not a push that runs: a search, prose, another git verb, another tool
+                        "rg 'git push origin main' docs", "git stash push -u -m main",
+                        "git log --grep push main", "docker push $IMAGE", "$ADB push a.apk /data",
+                        "git commit -m 'say how to git push to main'",
+                        "git commit -F - <<'EOF'\nExplain git push in the readme\n\n"
+                        "It doesn't git push by itself\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_an_mcp_call_that_changes_a_branch_on_the_forge_is_denied_in_a_lane(self):
+        # rule: R-LANE-FORGE-BRANCH-WRITE
+        # the gates, the verifier and the write boundary see the commits git push carries, not
+        # a file the forge's own API commits or a branch it deletes
+        for tool, arguments in (
+                ("mcp__GitLab-MCP__push_files", {"branch": "main", "files": []}),
+                ("mcp__GitLab-MCP__create_or_update_file", {"branch": "x"}),
+                ("mcp__GitLab-MCP__delete_branch", {"branch": "main"}),
+                ("mcp__GitLab-MCP__unprotect_branch", {"branch": "main"}),
+                ("mcp__claude_ai_Corp__add_commit", {"branch": "x"}),
+                ("mcp__GitLab-MCP__gitlab_api_request", {"method": "DELETE"}),
+                ("mcp__github__delete_file", {"branch": "main"})):
+            with self.subTest(tool=tool):
+                reason = self.deny_reason(self.decide(None, tool, arguments))
+                self.assertIn("BOUNDARY_VIOLATION", reason)
+                self.assertIn("git push", reason)
+                # in no lane there is no run whose gates it would pass by
+                self.assertIsNone(ppl_guard.decide(payload(None, tool, arguments), []))
+        for tool, arguments in (
+                ("mcp__GitLab-MCP__create_merge_request", {"title": "x"}),
+                ("mcp__GitLab-MCP__create_merge_request_note", {"body": "Fixed."}),
+                ("mcp__GitLab-MCP__get_file_contents", {"ref": "main"})):
+            with self.subTest(allowed=tool):
+                self.assertIsNone(self.decide(None, tool, arguments))
+
+    def test_the_default_branch_is_the_one_the_lane_was_registered_with(self):
+        # rule: R-PUSH-DEFAULT-BRANCH
+        # main and master stay out of reach whatever the harness names: they are what a lane
+        # registered before the branch was recorded is held to
+        push = "git push origin HEAD:refs/heads/%s"
+        for recorded, denied, allowed in (("develop", ("develop", "main", "master"), "trunk"),
+                                          (None, ("main", "master"), "develop"),
+                                          (["x"], ("main", "master"), "develop")):
+            fixtures.bind_lane(LANE_A, self.checkout, worktree=self.worktree[LANE_A],
+                               default_branch=recorded)
+            for branch in denied:
+                with self.subTest(recorded=recorded, branch=branch):
+                    reason = self.deny_reason(self.bash(push % branch))
+                    self.assertIn("BOUNDARY_VIOLATION", reason)
+                    self.assertIn("may not push to or delete the default branch", reason)
+            with self.subTest(recorded=recorded, branch=allowed):
+                self.assertIsNone(self.bash(push % allowed))
+
     def test_writes_under_the_checkouts_git_dir_are_denied(self):
         # rule: R-LANE-SHARED-GIT-DIR
         # R33, R35: the shared config, hooks and info, which every lane on the checkout and

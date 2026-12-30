@@ -42,6 +42,15 @@ class TestGlob(unittest.TestCase):
     def test_suffix_pattern_at_root_level(self):
         self.assertTrue(boundary.glob_match("FooIT.java", "**/*IT.java"))
 
+    def test_a_line_break_in_a_name_does_not_hide_it_from_a_glob(self):
+        for pattern in ("infra/**", "**/prod.tf", "infra/*/prod.tf", "**"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(boundary.glob_match("infra/a\nb/prod.tf", pattern))
+
+    def test_a_name_ending_in_a_line_break_is_not_the_name_without_it(self):
+        self.assertFalse(boundary.glob_match("src/ok.py\n", "src/ok.py"))
+        self.assertFalse(boundary.glob_match("src/ok.py\n", "src/*.py"))
+
 
 class TestPatternsFromSnapshot(unittest.TestCase):
     def test_a_snapshot_without_a_tests_key_means_the_java_defaults(self):
@@ -308,6 +317,82 @@ class TestDiff(unittest.TestCase):
             boundary.check_diff("ppl-code-worker", self.DIFF, BOUND, JAVA)
         self.assertEqual(ctx.exception.code, "BOUNDARY_VIOLATION")
         self.assertIn("source/core/ledger/L.java", ctx.exception.message)
+
+    def test_a_section_that_names_no_file_as_text_is_refused(self):
+        # rule: R-APPLY-PATCH-BOUNDARY
+        # git applies each of these to the ledger file, and none has a --- or +++ line for it
+        ledger, orders = "source/core/ledger/L.java", "source/core/orders/L.java"
+        git_line = "diff --git a/%s b/%s\n"
+        sections = {
+            "rename": git_line % (ledger, orders) + "similarity index 100%%\nrename from %s\n"
+                      "rename to %s\n" % (ledger, orders),
+            "mode": git_line % (ledger, ledger) + "old mode 100644\nnew mode 100755\n",
+            "binary": git_line % (ledger, ledger) + "index 1..2 100644\nGIT binary patch\n"
+                      "literal 1\nIcmZPo000310RR91\n\nliteral 0\nHcmV?d00001\n\n",
+            "empty": git_line % (ledger, ledger) + "new file mode 100644\nindex 0000000..e69de29\n",
+        }
+        inside = ("diff --git a/source/core/orders/Foo.java b/source/core/orders/Foo.java\n"
+                  "--- a/source/core/orders/Foo.java\n+++ b/source/core/orders/Foo.java\n"
+                  "@@ -1 +1 @@\n-old\n+new\n")
+        for name, section in sections.items():
+            for text in (section, inside + section, section + inside):
+                with self.subTest(section=name, first=text.startswith(section)):
+                    with self.assertRaises(PplError) as ctx:
+                        boundary.check_diff("ppl-code-worker", text, BOUND, JAVA)
+                    self.assertEqual(ctx.exception.code, "BOUNDARY_VIOLATION")
+                    self.assertIn("L.java", ctx.exception.message)
+
+    def test_a_text_patch_after_a_bare_section_does_not_cover_for_it(self):
+        # rule: R-APPLY-PATCH-BOUNDARY
+        # a blank line ends the section for git, which applies it and then the patch below
+        ledger, orders = "source/core/ledger/L.java", "source/core/orders/L.java"
+        below = "\n--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-old\n+new\n" % (orders, orders)
+        rename = "similarity index 100%%\nrename from %s\nrename to %s\n" % (ledger, orders)
+        for section in ("diff --git a/%s b/%s\n" % (ledger, orders) + rename,
+                        "diff --git a/%s b/%s\n" % (orders, orders) + rename,
+                        "diff --git a/%s b/%s\n" % (ledger, ledger)
+                        + "old mode 100644\nnew mode 100755\n"):
+            with self.subTest(section=section):
+                with self.assertRaises(PplError) as ctx:
+                    boundary.check_diff("ppl-code-worker", section + below, BOUND, JAVA)
+                self.assertEqual(ctx.exception.code, "BOUNDARY_VIOLATION")
+                self.assertIn(ledger, ctx.exception.message)
+
+    def test_a_header_git_would_read_as_another_path_is_refused(self):
+        # rule: R-APPLY-PATCH-BOUNDARY
+        # git drops the first component whatever it is, decodes a quoted name and cuts a date
+        wide = {"write": ["source/**", "x/**", "\"b/**"], "forbid": ["source/core/ledger/L.java"]}
+        for header in ("x/source/core/ledger/L.java", "source/core/ledger/L.java",
+                       "\"b/source/core/ledger/L.java\"",
+                       "b/source/core/ledger/L.java 2026-01-01 00:00:00.000000000 +0000"):
+            with self.subTest(header=header):
+                text = "--- /dev/null\n+++ %s\n@@ -0,0 +1 @@\n+new\n" % header
+                with self.assertRaises(PplError) as ctx:
+                    boundary.check_diff("ppl-code-worker", text, wide, JAVA)
+                self.assertEqual(ctx.exception.code, "BOUNDARY_VIOLATION")
+
+    def test_a_date_after_a_tab_is_not_part_of_the_name(self):
+        # rule: R-APPLY-PATCH-BOUNDARY
+        wide = {"write": ["source/**"], "forbid": ["source/core/ledger/L.java"]}
+        text = ("--- a/source/core/ledger/L.java\t2026-01-01 00:00:00\n"
+                "+++ b/source/core/ledger/L.java\t2026-01-01 00:00:00\n@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual(boundary.diff_paths(text), ["source/core/ledger/L.java"])
+        with self.assertRaises(PplError):
+            boundary.check_diff("ppl-code-worker", text, wide, JAVA)
+
+    def test_the_patches_git_writes_for_text_files_are_read(self):
+        text = ("diff --git a/source/core/orders/Old.java b/source/core/orders/New name.java\n"
+                "similarity index 90%\nrename from source/core/orders/Old.java\n"
+                "rename to source/core/orders/New name.java\nindex 1..2 100644\n"
+                "--- a/source/core/orders/Old.java\n+++ b/source/core/orders/New name.java\t\n"
+                "@@ -1 +1 @@\n-old\n+new\n"
+                "diff --git a/source/core/orders/Add.java b/source/core/orders/Add.java\n"
+                "new file mode 100644\nindex 0..1\n--- /dev/null\n"
+                "+++ b/source/core/orders/Add.java\n@@ -0,0 +1 @@\n+new\n")
+        self.assertEqual(boundary.diff_paths(text),
+                         ["source/core/orders/Old.java", "source/core/orders/New name.java",
+                          "source/core/orders/Add.java"])
+        boundary.check_diff("ppl-code-worker", text, BOUND, JAVA)
 
     def test_check_diff_rejects_crafted_traversal_path(self):
         # rule: R-PATH-TRAVERSAL

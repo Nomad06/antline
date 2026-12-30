@@ -39,11 +39,14 @@ test suite fails if a blocking row has no test that asserts the refusal.
   no open blocking finding, a secret scan and the rest.
 - **A review loop that answers reviewers.** Each new remark gets exactly one outcome: a fix
   that goes through the whole loop again, a reply that cites `file:line` or a receipt, or a
-  question to you when the agent disagrees or the remark needs a decision.
+  question to you when the agent disagrees or the remark needs a decision. On GitHub a remark
+  is a review or a comment on the diff: the pull request's conversation is not read.
 - **You stay in charge of the irreversible parts.** The hook denies resolving a reviewer's
   thread and merging to every session, the orchestrator included [R-MCP-RESOLVE-THREAD]
-  [R-MCP-MERGE-MR] [R-FORGE-GH-NO-APPROVE-MERGE], and it holds tracker writes back until
-  the merge is observed [R-JIRA-GATE].
+  [R-MCP-MERGE-MR] [R-FORGE-GH-NO-APPROVE-MERGE] [R-FORGE-GLAB-NO-APPROVE-MERGE], refuses a
+  lane's push to the default branch [R-PUSH-DEFAULT-BRANCH], and holds tracker writes back
+  until the merge is observed [R-JIRA-GATE]. Protect the default branch on GitHub or GitLab as
+  well: the hook reads the command an agent runs, not what a script does once it runs.
 - **Runs that survive a crash.** State lives on disk, `ppl recover` picks a run up after a
   restart, and a run that hits something it should not decide parks with a code and a
   question for you.
@@ -128,9 +131,9 @@ the test writer tries to `cat` product code and the hook denies it
 **Pros**
 
 - Independent tests by construction, not by a line in a prompt.
-- The limits that matter are code. `ppl/_assets/rules.toml` holds 211 rules, 161 of them blocking,
+- The limits that matter are code. `ppl/_assets/rules.toml` holds 218 rules, 168 of them blocking,
   and `tests/test_rule_matrix.py` ties every blocking rule to a test that asserts the
-  refusal. The suite has 3497 tests, and `tools/cage_check.py` drives the hook the way
+  refusal. The suite has 3634 tests, and `tools/cage_check.py` drives the hook the way
   Claude Code does.
 - `ppl metrics` warns when its numbers point at a broken setup, such as a verifier that passes
   everything or a role that keeps hitting the cage, and `ppl metrics --text` prints it as plain lines.
@@ -284,8 +287,9 @@ tier verified by `ppl models verify`, otherwise every draft is a new call.
 The Models screen offers three presets, a tier and an effort per role: Economy, Balanced
 and Max quality. The same presets are `ppl routing preset economy|balanced|max`.
 
-The studio listens on loopback only. Every request needs the session token in the link
-`ppl serve` prints [R-STUDIO-SESSION-TOKEN].
+The studio listens on loopback only. Every request for data needs the session token in the link
+`ppl serve` prints, which the browser keeps for the studio's own address alone, out of reach of
+any other web server on this machine [R-STUDIO-SESSION-TOKEN].
 
 After setup the studio has four more pages. **Agents** sets the model tier and effort per
 role (or a preset for all of them), shows each role's base prompt beside its project notes
@@ -305,6 +309,9 @@ throwaway run. Every save from a form, an editor or a preset keeps the content i
 `~/.ppl/studio/history/`, and Expert mode shows those versions with a restore for
 `harness.toml`, the role notes and `routing.toml`. A save that would overwrite a file changed in
 another tab or a terminal since the page loaded it is refused [R-STUDIO-CHANGED-ON-DISK].
+Installing a harness over one of the same name moves the old one whole, git history included, to
+`~/.ppl/harnesses/.replaced/`, and a new one for the same checkout takes over the accepted
+lessons and the role notes it does not bring itself.
 
 ## Hooks
 
@@ -315,7 +322,8 @@ You register nothing by hand:
 ```json
 {"hooks": {
   "PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command",
-    "command": "/path/to/python3.11 /path/to/site-packages/ppl/_assets/hooks/ppl_guard.py --task KEY-123", "timeout": 5}]}],
+    "command": "/path/to/python3.11 /path/to/site-packages/ppl/_assets/hooks/ppl_guard.py --task KEY-123", "timeout": 5,
+    "onFailure": "block"}]}],
   "SubagentStart": [{"matcher": "", "hooks": [{"type": "command",
     "command": "/path/to/python3.11 /path/to/site-packages/ppl/_assets/hooks/ppl_dispatch.py --task KEY-123", "timeout": 5}]}],
   "SubagentStop": [{"matcher": "", "hooks": [{"type": "command",
@@ -336,6 +344,10 @@ own command line, never from shared state, so a hook acts on its own lane's run 
 hooks of your `~/.claude/settings.json` and of a project's `.claude/settings.json` out of it:
 a lane runs ppl's hooks, the managed settings' and whatever its start directory's
 `.claude/settings.local.json` holds, a file ppl does not write.
+
+`onFailure` makes a guard that cannot start, dies or runs past its timeout block the call
+[R-GUARD-INTERNAL-ERROR-DENIES-ROLES]. Claude Code reads it from version 2.1.295 on, and an
+older one lets such a call through, so keep Claude Code current.
 
 The guard is the cage, the dispatch hook counts role dispatches, and the usage hook
 records each role's and the orchestrator's tokens in the run's `log.jsonl` when a role
