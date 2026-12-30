@@ -240,6 +240,29 @@ class TestDispatchLeak(unittest.TestCase):
                 self.assertIn("PriceCalculator.java", reason)
                 git(self.repo, "config", "--unset", key)
 
+    def test_a_git_attribute_does_not_hide_the_added_lines(self):
+        # rule: R-TEST-WORKER-DISPATCH-LEAK
+        # git prints "Binary files differ" for such a path and no line of it
+        for attribute in ("-diff", "binary"):
+            with self.subTest(attribute=attribute):
+                write(self.repo, ".gitattributes", "*.java %s\n" % attribute)
+                self.commit_implementation()
+                reason = self.reason(self.decide(dispatch(BODY_ONE + "\n" + BODY_TWO)))
+                self.assertIn("BOUNDARY_VIOLATION", reason)
+                self.assertIn("PriceCalculator.java", reason)
+
+    def test_a_textconv_the_repository_configures_is_not_run(self):
+        # rule: R-TEST-WORKER-DISPATCH-LEAK
+        # git diff runs it as a command, here from the hook, and compares what it prints
+        ran = self.repo / "ran"
+        write(self.repo, ".gitattributes", "*.java diff=x\n")
+        git(self.repo, "config", "diff.x.textconv", "touch '%s'; true" % ran)
+        self.commit_implementation()
+        reason = self.reason(self.decide(dispatch(BODY_ONE + "\n" + BODY_TWO)))
+        self.assertIn("BOUNDARY_VIOLATION", reason)
+        self.assertIn("PriceCalculator.java", reason)
+        self.assertFalse(ran.exists(), "the hook ran the repository's textconv")
+
     def test_a_control_character_does_not_hide_the_added_lines_after_it(self):
         # rule: R-TEST-WORKER-DISPATCH-LEAK
         # git ends a line at a newline alone, and Python's text tools end one at these too

@@ -1334,7 +1334,26 @@ def _read_verb_allowed(tokens, state, cwd, preceded_by_pipe, patterns):
     return all(_path_is_provably_test_scoped(p, state, cwd, patterns) for p in paths)
 
 
+def _group_problem(segment):
+    """(word, reason) for the first word of `segment` holding a parenthesis outside quotes, or
+    None. No shape of the allowlist needs one, and zsh runs the command inside a =( ) and
+    inside a glob's (e:...:) wherever the word stands: an argument, an assignment's value, a
+    redirect's target [R-TEST-WORKER-BASH-READS]."""
+    mask = _outside_quotes(segment)
+    if mask is None:
+        return segment, "uses quoting the guard cannot follow"
+    word = next((word for word in mask.split() if "(" in word or ")" in word), None)
+    if word is None:
+        return None
+    start = mask.index(word)
+    return segment[start:start + len(word)], (
+        "uses shell expansion the guard cannot resolve (a parenthesis outside quotes: a pattern "
+        "group, a zsh glob qualifier or a =( ) substitution)")
+
+
 def _segment_allowed(segment, state, cwd, preceded_by_pipe, shapes, patterns):
+    if _group_problem(segment):
+        return False
     exported = _ENV_EXPORT_RE.match(segment)
     if exported:
         return exported.group(1) not in _REFUSED_ENV
@@ -1425,7 +1444,8 @@ def _segment_problem(segment, tokens, body):
 
 def _denied_segment_reason(segment, command):
     tokens = _shlex_tokens(segment) or []
-    found = _segment_problem(segment, tokens, _strip_trailing_redirect(tokens))
+    found = (_group_problem(segment)
+             or _segment_problem(segment, tokens, _strip_trailing_redirect(tokens)))
     if found:
         return "ppl-test-worker's Bash word %s %s: %s" % (found[0], found[1], command)
     return "ppl-test-worker may not read main sources via Bash: %s" % command

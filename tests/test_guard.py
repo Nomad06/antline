@@ -3647,6 +3647,11 @@ class TestGuard(unittest.TestCase):
                     reason = self.deny_reason(decide(payload(None, tool, arguments), argv))
                     self.assertIn("BOUNDARY_VIOLATION", reason)
                     self.assertIn(why, reason)
+        # a lane refuses every raw write for another reason, a session in no lane this one
+        self.assertIn("a human performs the merge", self.deny_reason(decide(payload(
+            None, "mcp__GitLab-MCP__gitlab_api_request",
+            {"method": "POST", "path": "projects/1/merge_requests/7/notes",
+             "body": {"body": "/merge"}}), ())))
         self.assertIsNone(decide(payload(
             None, "mcp__GitLab-MCP__create_merge_request_note", {"body": "Fixed in abc1234."})))
 

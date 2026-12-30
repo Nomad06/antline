@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from . import flags_before, read_fragment, spelled
+from . import flags_before, raw_write, read_fragment, spelled
 
 KIND = "gitlab"
 VOCABULARY = {"noun": "merge request", "short": "MR", "id_word": "iid"}
@@ -27,11 +27,16 @@ _RAW_OPERATIONS = frozenset({"gitlab_api_request", "execute_graphql"})
 _WRITES_TEXT = re.compile(r"^(?!get_|list_|mr_).*"
                           r"(?:note|discussion|thread|comment|review|merge_request)")
 _RESOLVE_FLAGS = ("resolved", "resolve_discussion")
-_QUICK = tuple((r"/%s(?![\w/.-])" % words, why)
+_QUICK = tuple((r"(?:/|%%2[Ff])%s(?![\w/.-])" % words, why)
                for words, why in (("merge", _NO_MERGE),
                                   (r"(?:approve|submit_review[ \t]+approve)", _NO_APPROVE)))
 _QUICK_ACTIONS = tuple((re.compile(r"(?m)(?:^|=)[ \t]*" + action), why)
                        for action, why in _QUICK)
+# A raw call spells the same text inside JSON, a GraphQL string or a URL's query, where a quote
+# may open its first line and an escape stands for a line break.
+_RAW_QUICK_ACTIONS = tuple(
+    (re.compile(r"(?m)(?:^|[=\"']|\\[nr]|%0[AaDd])[ \t]*" + action), why)
+    for action, why in _QUICK)
 # A REST route, a GraphQL mutation or a field that merges, approves or resolves. merge_ref and
 # approvals are reads.
 _ROUTES = (
@@ -61,7 +66,8 @@ _DENIED_BASH = (
 ) + tuple(
     (re.compile(_GLAB + route), why) for route, why in _ROUTES
 ) + tuple(
-    (re.compile(_GLAB + r"(?<=[\s\"'=])" + action), why) for action, why in _QUICK
+    (re.compile(_GLAB + r"(?:(?<=[\s\"'=])|(?<=\\[nr])|(?<=%0[AaDd]))" + action), why)
+    for action, why in _QUICK
 ) + (
     (re.compile(_START + r"(?>" + _SPAN + r"\bgit\b)(?>" + _SPAN + r"\bpush)" + _SPAN
                 + r"\bmerge_request\.(?:auto_merge|merge_when_pipeline_succeeds)\b"), _NO_MERGE),
@@ -92,6 +98,8 @@ def denied_call(operation, arguments):
         return _NO_APPROVE
     if operation in _RAW_OPERATIONS:
         patterns = _RAW_ROUTES
+        if raw_write(operation, arguments):
+            patterns += _RAW_QUICK_ACTIONS
     elif _WRITES_TEXT.search(operation):
         if any(str(arguments.get(flag)).lower() == "true" for flag in _RESOLVE_FLAGS):
             return _NO_RESOLVE

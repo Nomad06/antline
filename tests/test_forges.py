@@ -160,6 +160,12 @@ class TestSurface(unittest.TestCase):
                 ("glab api projects/g%2Fp/merge_requests/$IID/merge --method PUT", MERGE),
                 ("glab api graphql -f query='mutation { mergeRequestAccept(input: {}) }'", MERGE),
                 ("glab mr note 7 -m '/merge'", MERGE), ("glab mr note 7 -m 'Done.\n/merge'", MERGE),
+                ("glab mr note 7 -m $'Done.\\n/merge'", MERGE),
+                ("glab api graphql -f query='mutation { createNote(input: {body: \"Ok\\n/merge\"})"
+                 " { errors } }'", MERGE),
+                ("glab api -X POST 'projects/1/merge_requests/7/notes?body=%2Fmerge'", MERGE),
+                ("glab api -X POST 'projects/1/merge_requests/7/notes?body=Ok.%0A%2fapprove'",
+                 APPROVE),
                 ("glab mr update 7 --description=/merge", MERGE),
                 ("glab api projects/1/merge_requests/7/notes -f body=/merge", MERGE),
                 ("git push -o merge_request.auto_merge origin x", MERGE),
@@ -197,6 +203,7 @@ class TestSurface(unittest.TestCase):
                         "glab api projects/1/merge_requests/7", "glab ci status",
                         "glab api projects/1/merge_requests/7/approvals",
                         "glab api projects/1/merge_requests/7/merge_ref",
+                        "glab api projects/g%2Fmerge/merge_requests/7",
                         "glab api projects/1/merge_requests/7/notes -f body=hi",
                         "git push -o ci.skip -o merge_request.create origin x",
                         "git log --grep auto_merge", "git merge --no-ff x"):
@@ -253,6 +260,8 @@ class TestSurface(unittest.TestCase):
     def test_a_call_that_merges_approves_or_resolves_is_denied_under_any_server_name(self):
         # rule: R-MCP-MERGE-MR, R-MCP-APPROVE-MR, R-MCP-RESOLVE-THREAD
         put = {"method": "PUT", "path": "projects/1/merge_requests/7/merge"}
+        note = {"method": "POST", "path": "projects/1/merge_requests/7/notes"}
+        create_note = 'mutation { createNote(input: {noteableId: "x", body: "%s"}) { errors } }'
         for operation, arguments, expected in (
                 ("merge_merge_request", {}, MERGE), ("accept_merge_request", {"sha": "a"}, MERGE),
                 ("merge_pull_request", {}, MERGE), ("gitlab_api_request", put, MERGE),
@@ -265,6 +274,17 @@ class TestSurface(unittest.TestCase):
                  MERGE),
                 ("execute_graphql", {"query": "mutation { discussionToggleResolve(input: {}) }"},
                  RESOLVE),
+                ("gitlab_api_request", dict(note, body={"body": "Fixed.\n/merge"}), MERGE),
+                ("gitlab_api_request", dict(note, body='{"body": "/approve"}'), APPROVE),
+                ("gitlab_api_request", dict(note, body='{"body": "Fixed.\\n/merge"}'), MERGE),
+                ("gitlab_api_request", dict(note, path=note["path"] + "?body=%2Fmerge"), MERGE),
+                ("gitlab_api_request", dict(note, path=note["path"] + "?body=Ok.%0A%2Fmerge"),
+                 MERGE),
+                ("execute_graphql", {"query": create_note % "/merge"}, MERGE),
+                ("execute_graphql", {"query": create_note % "Fixed.\\n/approve"}, APPROVE),
+                ("execute_graphql", {"query": "mutation($b: String!) { createNote(input: "
+                                              "{body: $b}) { errors } }",
+                                     "variables": {"b": "/merge"}}, MERGE),
                 ("create_merge_request_note", {"body": "Fixed.\n/merge"}, MERGE),
                 ("create_merge_request", {"description": "Adds x.\n\n  /merge"}, MERGE),
                 ("create_note", {"body": "/approve"}, APPROVE),
@@ -311,6 +331,10 @@ class TestSurface(unittest.TestCase):
                 ("pull_request_review_write", {"method": "unresolve_thread"}),
                 ("execute_graphql", {"query": "{ project(fullPath: \"g/p\") { id } }"}),
                 ("gitlab_api_request", {"method": "GET", "path": "projects/1/merge_requests/7"}),
+                ("gitlab_api_request", {"method": "POST", "body": {"body": "See docs/merge."},
+                                        "path": "projects/1/merge_requests/7/notes"}),
+                ("gitlab_api_request", {"method": "GET", "path": "projects/1/search?search=/merge"}),
+                ("execute_graphql", {"query": '{ project(fullPath: "g/p") { x(search: "/merge") } }'}),
                 ("slack_send_message", {"message": "/merge"}), ("frob", None), ("frob", ["x"])):
             with self.subTest(operation=operation, arguments=arguments):
                 self.assertIsNone(forges.denied_call("mcp__GitLab-MCP__" + operation, arguments))

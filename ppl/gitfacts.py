@@ -280,11 +280,13 @@ def added_lines(repo, base, timeout=2.0):
                            % (args[0], repo, result.stderr.decode("utf-8", "replace").strip()))
         return result.stdout
 
-    # _lines_added reads the b/ of a header, which diff.noprefix and diff.mnemonicPrefix change
+    # _lines_added reads the b/ of a header, which diff.noprefix and diff.mnemonicPrefix change.
+    # An attribute can call a file binary, which prints no line of it, or name a textconv, a
+    # command of the repository's config that git would run here.
     added = {}
-    for rel, _, text in _lines_added(run("diff", "-U0", "--no-color", "--no-ext-diff",
-                                         "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
-                                         base, "--")):
+    for rel, _, text in _lines_added(run("diff", "-U0", "--no-color", "--text",
+                                         "--no-ext-diff", "--no-textconv", "--no-renames",
+                                         "--src-prefix=a/", "--dst-prefix=b/", base, "--")):
         added.setdefault(rel, []).extend(text.splitlines())
     untracked = run("ls-files", "--others", "--exclude-standard", "-z")
     for rel in untracked.decode("utf-8", "replace").split("\0"):

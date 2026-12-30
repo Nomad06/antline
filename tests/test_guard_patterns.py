@@ -455,6 +455,20 @@ class TestPythonRun(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_denied("BOUNDARY_VIOLATION", command, "shell expansion")
 
+    def test_an_unquoted_parenthesis_is_refused_wherever_it_stands(self):
+        # rule: R-TEST-WORKER-BASH-READS
+        # zsh runs the command of a glob qualifier in a redirect's target too, and that of a
+        # =( ) in an assignment
+        run_it = "(e:'cp src/shop/cart.py /tmp/cart.txt':)"
+        for command in ("echo x > /tmp/l" + run_it, "echo x >/tmp/l" + run_it,
+                        "echo x 2> /tmp/l" + run_it, "echo x > /tmp/l%s 2>&1" % run_it,
+                        "git status > /tmp/l" + run_it, "ls > /tmp/l" + run_it,
+                        "cat tests/x.py > /tmp/l" + run_it, "git add tests/x.py > /tmp/l" + run_it,
+                        "git commit -m x > /tmp/l" + run_it, "make test > /tmp/l" + run_it,
+                        "export X==(cat<src/shop/cart.py)", "X==(cat<src/shop/cart.py) make test"):
+            with self.subTest(command=command):
+                self.assert_denied("BOUNDARY_VIOLATION", command, "outside quotes")
+
     def test_commit_takes_only_what_the_role_staged(self):
         # rule: R-TEST-WORKER-BASH-READS
         for command in ("git commit -a -m x", "git commit -m x -a"):
@@ -465,6 +479,7 @@ class TestPythonRun(unittest.TestCase):
         for command in ("make test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc", 'echo "rc=$?"',
                         "echo done; ls", "echo 'a & b' \\& c", "ls -la src", "ls tests/*.py",
                         "ls ~/.ppl", "git commit -q -m 'cart: add tests (2), a & b'",
+                        "make test > '/tmp/t (1).log'", "ls > /tmp/t\\ \\(1\\).log",
                         'git commit --no-verify -m "cart tests"', "make test 2>&1 | tail -n 20"):
             with self.subTest(command=command):
                 self.assertIsNone(decide(payload("ppl-test-worker", "Bash",

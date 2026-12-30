@@ -545,8 +545,10 @@ has no documented need for either, and keeping a restricted form was still more 
 derived. A command substitution (`$(`, a backtick) anywhere in the raw string denies the
 whole command before any segment is even classified: it is the one construct that could
 smuggle an unrelated read inside an otherwise-allowed shape's own argument (a module name, a
-commit message, a file argument) [R-TEST-WORKER-BASH-READS]. A read or `git add` path is judged
-as written, so a path the shell would rewrite before opening it is unclassifiable and denies,
+commit message, a file argument) [R-TEST-WORKER-BASH-READS]. A parenthesis outside quotes denies
+its segment wherever it stands, a redirect's target and an assignment's value included, since zsh
+runs the command inside a `=( )` and inside a glob's `(e:...:)`, and no shape needs one
+[R-TEST-WORKER-BASH-READS]. A read or `git add` path is judged as written, so a path the shell would rewrite before opening it is unclassifiable and denies,
 naming the expansion: a brace (`tests/{x,../src/a.py}` matches `tests/**` and reads `src/`), a
 parenthesis (a pattern group, or a zsh glob qualifier that can run code), `$` or a backtick, a
 leading `=` or `~user`, a `..` segment, and a glob segment starting with `.` or `[`, which can

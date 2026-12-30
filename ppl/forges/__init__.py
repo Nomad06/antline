@@ -56,16 +56,20 @@ def denied_call(tool, arguments):
     return None
 
 
+def raw_write(operation, arguments):
+    """True for a raw REST or GraphQL `operation` that is not a plain read."""
+    if operation == "gitlab_api_request":
+        return str(arguments.get("method")).upper() not in ("GET", "HEAD")
+    return (operation == "execute_graphql"
+            and _MUTATION_RE.search(spelled(arguments)) is not None)
+
+
 def changes_branch(tool, arguments):
     """True for an MCP call that can change a branch on a forge with no commit of the run: one
     of _BRANCH_WRITES, or a raw API call that is not a plain read."""
     operation = _operation(tool)
     arguments = arguments if isinstance(arguments, dict) else {}
-    if operation == "gitlab_api_request":
-        return str(arguments.get("method")).upper() not in ("GET", "HEAD")
-    if operation == "execute_graphql":
-        return _MUTATION_RE.search(spelled(arguments)) is not None
-    return operation in _BRANCH_WRITES
+    return operation in _BRANCH_WRITES or raw_write(operation, arguments)
 
 
 def spelled(arguments):
