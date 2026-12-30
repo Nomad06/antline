@@ -1557,6 +1557,15 @@ class TestGuard(unittest.TestCase):
             "install -m 644 -o me /tmp/x %s"))
         self.assertEqual(self.role_write("rsync -a --exclude y /tmp/x source/core/orders/Foo.java"), "")
 
+    def test_an_ansi_c_quote_does_not_hide_the_write_after_it(self):
+        # rule: R-GUARD-BASH-WRITE-BOUNDARY
+        # $'\\'' is one whole word, so the & behind it ends the command
+        target = "source/core/orders/src/test/java/FooTest.java"
+        for command in ("echo $'\\''&cp a %s&Y=\\'" % target, "echo $'\\''&echo x>%s&Y=\\'" % target):
+            with self.subTest(command=command):
+                self.assertIn("BOUNDARY_VIOLATION", self.deny_reason(decide(payload(
+                    "ppl-code-worker", "Bash", {"command": command}))))
+
     def test_a_zsh_clobber_redirect_writes_its_file(self):
         # rule: R-GUARD-BASH-WRITE-BOUNDARY
         # Claude Code runs Bash commands in the user's shell, zsh on a Mac

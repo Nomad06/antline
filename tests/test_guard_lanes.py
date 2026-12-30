@@ -1411,6 +1411,7 @@ class TestLaneProtection(LaneCase):
                         "git -C %s push origin main" % worktree,
                         "/usr/bin/git push origin main", "cd %s && git push origin main" % worktree,
                         "git push origin main 2>&1 | tail -3", "make & git push origin main",
+                        "echo $'\\''&git push origin main&Y=\\'",
                         "(git push origin main)", "echo $(git push origin main)",
                         "env GIT_TRACE=1 git push origin main", "timeout 60 git push origin main",
                         "if true; then git push origin main; fi",

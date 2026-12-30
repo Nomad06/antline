@@ -1628,7 +1628,10 @@ def _git_write_targets(args, cwd):
 # A quoted or backslash-escaped span of shell text: single quotes take nothing
 # as an escape, double quotes take a backslash. The two inner alternatives
 # start on different characters and the run is possessive, so one pass is linear.
-_QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\[\s\S])*+\"|\\[\s\S]")
+# `$'...'` takes a backslash escape, so `$'\''` is one whole word and '\' is another. `$$` is
+# the shell's pid, and a quote behind it is a plain one.
+_QUOTED_SPAN_RE = re.compile(r"\$\$|\$'(?:[^'\\]|\\[\s\S])*+'|'[^']*'"
+                             r"|\"(?:[^\"\\]|\\[\s\S])*+\"|\\[\s\S]")
 # Stands in for a protected character: a word character, never a metacharacter
 # or a digit, since a quoted digit is no fd number.
 _QUOTED = "_"
@@ -1649,7 +1652,8 @@ def _outside_quotes(text):
     """`text` with every character a quote or a backslash protects replaced by
     _QUOTED, so a metacharacter the shell acts on is found by its position,
     the length unchanged. None when a quote or an escape is left open."""
-    masked = _QUOTED_SPAN_RE.sub(lambda m: _QUOTED * len(m.group()), text)
+    masked = _QUOTED_SPAN_RE.sub(
+        lambda m: m.group() if m.group() == "$$" else _QUOTED * len(m.group()), text)
     if "'" in masked or '"' in masked or "\\" in masked:
         return None
     return masked

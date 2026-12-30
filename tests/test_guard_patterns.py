@@ -439,7 +439,11 @@ class TestPythonRun(unittest.TestCase):
                         "ls& cat src/shop/cart.py", "echo x &! cat src/shop/cart.py",
                         "echo x > /tmp/l 2>&1 & cp src/shop/cart.py /tmp/cart.txt",
                         "export X=a&cat<src/shop/cart.py", "X=a&cat<src/shop/cart.py make test",
-                        "git commit -m x & cat src/shop/cart.py", "echo it is & cat 'src/shop"):
+                        "git commit -m x & cat src/shop/cart.py", "echo it is & cat 'src/shop",
+                        # $'\\'' is one whole word to the shell, and $$ before a quote is no $'
+                        "export X=$'\\''&cat<src/shop/cart.py&Y=\\'",
+                        "X=$'\\''&cat<src/shop/cart.py&Y=\\' make test",
+                        "export X=$$'\\'&cat<src/shop/cart.py&Y='a'\\'"):
             with self.subTest(command=command):
                 self.assert_denied("BOUNDARY_VIOLATION", command)
 
