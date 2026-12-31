@@ -119,6 +119,8 @@ class TestScan(SecretScanCase):
                 secret_scan.scan(str(self.repo), base, sha)
         blob = self.git("rev-parse", "HEAD:c.txt")
         (self.repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        # git 2.56 reads a blob it misses from the worktree's file while the index matches it
+        (self.repo / "c.txt").unlink()
         with self.assertRaises(PplError) as caught:
             secret_scan.scan(str(self.repo), self.base, head)
         self.assertEqual(caught.exception.code, "EXTERNAL_BLOCKED")
